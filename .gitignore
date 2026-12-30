@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+/.pnp
+.pnp.*
+
+# Next.js
+/.next/
+/out/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Testing / scratch
+/tmp/
+*.log
+npm-debug.log*
+.vercel/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
+next-env.d.ts

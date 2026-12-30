@@ -1,0 +1,45 @@
+import type { Metadata } from 'next';
+import { IBM_Plex_Mono, IBM_Plex_Sans } from 'next/font/google';
+import './globals.css';
+import { NavBar } from '@/components/NavBar';
+
+const ibmPlexSans = IBM_Plex_Sans({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-ibm-plex-sans',
+  display: 'swap',
+});
+
+const ibmPlexMono = IBM_Plex_Mono({
+  subsets: ['latin'],
+  weight: ['400', '500', '600'],
+  variable: '--font-ibm-plex-mono',
+  display: 'swap',
+});
+
+export const metadata: Metadata = {
+  title: 'BeggingForBytes (BFB) — Temporary Resumable File Sharing',
+  description:
+    'Send files up to 500 MiB with resumable multipart uploads, SHA-256 verification, short-lived sharing codes, and immediate revocation.',
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html lang="en" className={`${ibmPlexSans.variable} ${ibmPlexMono.variable}`}>
+      <body className="min-h-screen flex flex-col bg-canvas text-ink-primary font-sans">
+        <NavBar />
+        <main className="flex-1">{children}</main>
+        <footer className="border-t border-border-muted py-6 px-4 sm:px-6">
+          <div className="max-w-2xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-ink-secondary font-mono tabular-nums">
+            <span>BEGGINGFORBYTES (BFB) // MAX 500 MiB // TTL 1H OR 24H</span>
+            <span>SHA-256 VERIFIED // DIRECT R2 MULTIPART</span>
+          </div>
+        </footer>
+      </body>
+    </html>
+  );
+}
