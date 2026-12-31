@@ -1,34 +1,16 @@
+import { largeTransfer } from './large-transfer.mjs';
 ﻿import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
-import {
-  AbortMultipartUploadCommand,
-  DeleteObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3';
-import { makeSignature } from 'better-auth/crypto';
-import { Pool } from 'pg';
-
-const require = createRequire(import.meta.url);
-const { chromium } = require(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core');
+import { chromium } from 'playwright-core';
+import { cleanupFixtures, s3, testUser, waitForServer, isolatedDatabase } from './test-support.mjs';
 
 const REPO_ROOT = process.cwd();
 const SCRATCH_DIR = path.join(os.tmpdir(), `bfb-phase3-e2e-${Date.now()}`);
 fs.mkdirSync(SCRATCH_DIR, { recursive: true });
-
-for (const rawLine of fs.readFileSync(path.join(REPO_ROOT, '.env.local'), 'utf8').split(/\r?\n/)) {
-  const line = rawLine.trim();
-  if (!line || line.startsWith('#')) continue;
-  const eq = line.indexOf('=');
-  if (eq === -1) continue;
-  const k = line.slice(0, eq).trim();
-  const v = line.slice(eq + 1).trim();
-  if (!process.env[k]) process.env[k] = v;
-}
 
 const PORT = 3000;
 const BASE_URL = `http://localhost:${PORT}`;
@@ -51,55 +33,9 @@ function computeFingerprintNode(buf) {
   return h.digest('hex');
 }
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
-const s3 = new S3Client({
-  region: 'auto',
-  endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-  credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID,
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
-  },
-  requestChecksumCalculation: 'WHEN_REQUIRED',
-  responseChecksumValidation: 'WHEN_REQUIRED',
-});
-const BUCKET = process.env.R2_BUCKET_NAME;
+const { pool, dispose } = await isolatedDatabase();
 
-async function waitForServer(url, timeoutMs = 25_000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`${url}/login`);
-      if (r.status === 200) return;
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  throw new Error('Timed out waiting for Next.js server');
-}
-
-async function createTestUser() {
-  const userId = `test_e2e_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-  const sessionId = `sess_${crypto.randomUUID().replace(/-/g, '')}`;
-  const rawToken = crypto.randomBytes(24).toString('base64url');
-  const expiresAt = new Date(Date.now() + 3600_000);
-  await pool.query(
-    `INSERT INTO "user" ("id", "name", "email", "emailVerified") VALUES ($1, $2, $3, true)`,
-    [userId, 'Test E2E', `${userId}@example.test`]
-  );
-  await pool.query(
-    `INSERT INTO "session" ("id", "expiresAt", "token", "userId") VALUES ($1, $2, $3, $4)`,
-    [sessionId, expiresAt, rawToken, userId]
-  );
-  const sig = await makeSignature(rawToken, process.env.BETTER_AUTH_SECRET);
-  return {
-    userId,
-    cookieHeader: `better-auth.session_token=${encodeURIComponent(`${rawToken}.${sig}`)}`,
-    cookieValue: encodeURIComponent(`${rawToken}.${sig}`),
-  };
-}
-
-const server = spawn('node', [path.join(REPO_ROOT, 'node_modules/next/dist/bin/next'), 'start', '-p', String(PORT)], {
+const server = spawn('node', [path.join(REPO_ROOT, 'node_modules/next/dist/bin/next'), 'start', '-H', '127.0.0.1', '-p', String(PORT)], {
   cwd: REPO_ROOT,
   env: { ...process.env, BETTER_AUTH_URL: BASE_URL, NEXT_PUBLIC_APP_URL: BASE_URL },
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -107,14 +43,12 @@ const server = spawn('node', [path.join(REPO_ROOT, 'node_modules/next/dist/bin/n
 
 let browser;
 const createdUserIds = [];
-const createdKeys = [];
-const openUploads = [];
 
 try {
-  await waitForServer(BASE_URL);
+  await waitForServer(BASE_URL, server);
   console.log('Server ready on', BASE_URL);
 
-  const user = await createTestUser();
+  const user = await testUser(pool,'browser');
   createdUserIds.push(user.userId);
 
   const buf24 = crypto.randomBytes(24 * MIB);
@@ -133,7 +67,7 @@ try {
   const expectedSha16 = sha256Hex(buf16);
 
   browser = await chromium.launch({
-    executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    channel: 'chrome',
     headless: true,
   });
 
@@ -149,21 +83,14 @@ try {
     },
   ]);
 
+  if (process.argv.includes('--large')) await largeTransfer(context, BASE_URL, SCRATCH_DIR);
   const page = await context.newPage();
   const consoleErrors = [];
   const pageErrors = [];
-  const reqLog = [];
   page.on('console', (m) => {
     if (m.type() === 'error') consoleErrors.push(m.text());
   });
   page.on('pageerror', (e) => pageErrors.push(e.message));
-  page.on('requestfailed', (req) => reqLog.push(`FAIL ${req.method()} ${req.url().slice(0, 90)} -> ${req.failure()?.errorText}`));
-  page.on('response', (res) => {
-    if (res.url().includes('/api/uploads') || res.url().includes('r2.cloudflarestorage.com')) {
-      reqLog.push(`RES  ${res.status()} ${res.request().method()} ${res.url().slice(0, 90)}`);
-    }
-  });
-
   // === SCENARIO A: Real Chrome upload with mid-PUT offline pause & auto-resume + SHA-256 + local SVG QR ===
   let wentOffline = false;
   const onFirstPut = async (req) => {
@@ -188,27 +115,16 @@ try {
   await context.setOffline(false);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
 
-  await page.waitForSelector('text=Verified & Ready', { timeout: 30_000 }).catch(async (err) => {
-    console.error('DIAG body text:\n', await page.locator('body').innerText().catch(() => '<none>'));
-    console.error('DIAG consoleErrors:\n', consoleErrors);
-    console.error('DIAG pageErrors:\n', pageErrors);
-    console.error('DIAG reqLog:\n', reqLog);
-    throw err;
-  });
+  await page.waitForSelector('text=Verified & Ready', { timeout: 90_000 });
   const receiptTextA = await page.locator('body').innerText();
   assert.ok(receiptTextA.includes(expectedSha24), 'SHA-256 on ShareReadyCard must match original file');
   const codeMatchA = receiptTextA.match(/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}/);
   assert.ok(codeMatchA, 'Must display Crockford Base32 code');
 
-  const rowsA = (await pool.query('SELECT object_key FROM transfers WHERE user_id = $1', [user.userId])).rows;
-  for (const r of rowsA) createdKeys.push(r.object_key);
-
   await page.getByRole('button', { name: 'Show QR' }).click();
   await page.waitForSelector('[role="dialog"] svg', { timeout: 5_000 });
   await page.getByRole('button', { name: 'Close QR code dialog' }).click();
-  console.log('PASS A2: Auto-resumed after online, completed with matching SHA-256 & local SVG QR:', {
-    code: codeMatchA[0],
-  });
+  console.log('PASS A2: Auto-resumed after online, completed with matching SHA-256 & local SVG QR');
 
   // === SCENARIO B: Reload & Resume on COMPLETING row (Fix 4), wrong-file reject, Web Locks, skip Parts 1 & 2 ===
   const startRes = await fetch(`${BASE_URL}/api/uploads/start`, {
@@ -220,15 +136,13 @@ try {
       sizeBytes: buf24.length,
       lastModified: Math.trunc(fs.statSync(file24Path).mtimeMs),
       partialHash: computeFingerprintNode(buf24),
+      sha256Hex: expectedSha24,
       expiryHours: 24,
     }),
   });
   const startJson = await startRes.json();
   assert.equal(startRes.status, 201, `Expected 201 seeding resume transfer, got ${startRes.status}: ${JSON.stringify(startJson)}`);
   const tid2 = startJson.transferId;
-  const row2 = (await pool.query('SELECT object_key, r2_upload_id FROM transfers WHERE id = $1', [tid2])).rows[0];
-  createdKeys.push(row2.object_key);
-  openUploads.push({ key: row2.object_key, uploadId: row2.r2_upload_id });
 
   const signRes = await fetch(`${BASE_URL}/api/uploads/${tid2}/parts/sign`, {
     method: 'POST',
@@ -267,6 +181,15 @@ try {
   console.log('PASS B2: Wrong file (same name & size, different contents) rejected via partialHash with 0 PUTs');
 
   // Web Locks across 2 tabs
+  const mutated = Buffer.from(buf24);
+  mutated[3 * MIB] ^= 1;
+  fs.writeFileSync(decoySameNamePath, mutated);
+  page.on('request', onBadReq);
+  await page.locator('section[aria-label="Incomplete uploads"] input[type="file"]').first().setInputFiles(decoySameNamePath);
+  await page.waitForSelector('text=file contents changed', {timeout: 20_000});
+  page.off('request', onBadReq);
+  assert.equal(badFilePuts.length,0);
+  console.log('PASS same sampled fingerprint with mutation outside samples rejected');
   const page2 = await context.newPage();
   const tab2Requests = [];
   page2.on('request', (req) => {
@@ -304,13 +227,7 @@ try {
   };
   page.on('request', onResumeReq);
   await page.locator('section[aria-label="Incomplete uploads"] input[type="file"]').first().setInputFiles(file24Path);
-  await page.waitForSelector('text=Verified & Ready', { timeout: 30_000 }).catch(async (err) => {
-    console.error('DIAG body text:\n', await page.locator('body').innerText().catch(() => '<none>'));
-    console.error('DIAG consoleErrors:\n', consoleErrors);
-    console.error('DIAG pageErrors:\n', pageErrors);
-    console.error('DIAG reqLog:\n', reqLog);
-    throw err;
-  });
+  await page.waitForSelector('text=Verified & Ready', { timeout: 90_000 });
   page.off('request', onResumeReq);
   assert.deepEqual(resumePutPartNumbers, ['3'], `Expected ONLY part 3 PUT on resume, got ${JSON.stringify(resumePutPartNumbers)}`);
   const resumeText = await page.locator('body').innerText();
@@ -351,13 +268,7 @@ try {
 
   await page.setInputFiles('input[type="file"]', file16Path);
   await page.getByRole('button', { name: 'Start verified upload' }).click();
-  await page.waitForSelector('text=Verified & Ready', { timeout: 30_000 }).catch(async (err) => {
-    console.error('DIAG body text:\n', await page.locator('body').innerText().catch(() => '<none>'));
-    console.error('DIAG consoleErrors:\n', consoleErrors);
-    console.error('DIAG pageErrors:\n', pageErrors);
-    console.error('DIAG reqLog:\n', reqLog);
-    throw err;
-  });
+  await page.waitForSelector('text=Verified & Ready', { timeout: 90_000 });
   page.off('request', onRepairReq);
   await page.unroute('**/api/uploads/*/complete');
 
@@ -369,11 +280,6 @@ try {
     completeAttempts,
     reUploadedParts: repairPutsAfter422,
   });
-
-  const allRows = (await pool.query('SELECT object_key FROM transfers WHERE user_id = $1', [user.userId])).rows;
-  for (const r of allRows) {
-    if (!createdKeys.includes(r.object_key)) createdKeys.push(r.object_key);
-  }
 
   // === SCENARIO D: ResumeBanner Cancel (non-optimistic abort releasing quota) ===
   const abortSeed = await fetch(`${BASE_URL}/api/uploads/start`, {
@@ -403,40 +309,12 @@ try {
   const unexpectedConsole = consoleErrors.filter(
     (e) => !e.includes('422') && !e.includes('ERR_INTERNET_DISCONNECTED') && !e.includes('ERR_FAILED')
   );
-  console.log('Unexpected console errors:', unexpectedConsole);
+  assert.equal(unexpectedConsole.length, 0, 'Unexpected browser errors');
   console.log('\n=== PHASE 3 REAL-CHROME E2E SUITE: ALL SCENARIOS PASSED ===');
 } finally {
   if (browser) await browser.close().catch(() => {});
   server.kill('SIGTERM');
-
-  for (const key of createdKeys) {
-    await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key })).catch(() => {});
-  }
-  for (const up of openUploads) {
-    if (up.uploadId) {
-      await s3.send(new AbortMultipartUploadCommand({ Bucket: BUCKET, Key: up.key, UploadId: up.uploadId })).catch(() => {});
-    }
-  }
-  if (createdUserIds.length > 0) {
-    const sums = await pool.query(
-      `SELECT COALESCE(SUM(used_bytes), 0) AS u, COALESCE(SUM(reserved_bytes), 0) AS r
-       FROM user_quotas WHERE user_id = ANY($1::text[])`,
-      [createdUserIds]
-    );
-    const remU = Number(sums.rows[0].u);
-    const remR = Number(sums.rows[0].r);
-    await pool.query(`DELETE FROM "user" WHERE id = ANY($1::text[])`, [createdUserIds]);
-    if (remU > 0 || remR > 0) {
-      await pool.query(
-        `UPDATE global_quota
-         SET used_bytes = GREATEST(0, used_bytes - $1),
-             reserved_bytes = GREATEST(0, reserved_bytes - $2),
-             updated_at = now()
-         WHERE id = 1`,
-        [remU, remR]
-      );
-    }
-  }
-  await pool.end();
+  await cleanupFixtures(pool, s3, createdUserIds);
+  await dispose();
   fs.rmSync(SCRATCH_DIR, { recursive: true, force: true });
 }

@@ -24,18 +24,20 @@ export async function GET(
     id: string;
     status: string;
     filename: string;
+    idempotency_key: string;
     declared_size: string;
     part_size: number;
     total_parts: number;
     file_last_modified: string;
     partial_hash: string;
+    sha256_hex: string | null;
     object_key: string;
     r2_upload_id: string | null;
     upload_expires_at: Date;
     expiry_hours: number;
   }>(
-    `SELECT id, status, filename, declared_size, part_size, total_parts,
-            file_last_modified, partial_hash, object_key, r2_upload_id,
+    `SELECT id, status, idempotency_key, filename, declared_size, part_size, total_parts,
+            file_last_modified, partial_hash, sha256_hex, object_key, r2_upload_id,
             upload_expires_at, expiry_hours
      FROM transfers
      WHERE id = $1 AND user_id = $2`,
@@ -84,8 +86,10 @@ export async function GET(
       totalParts: row.total_parts,
       lastModified: Number(row.file_last_modified),
       partialHash: row.partial_hash,
+      sha256Hex: row.sha256_hex,
       expiryHours: row.expiry_hours,
       uploadExpiresAt: new Date(row.upload_expires_at).toISOString(),
+      restartKey: !row.r2_upload_id && row.status === 'INITIATED' ? row.idempotency_key : undefined,
       uploadMissing,
       uploadedParts,
     },

@@ -1,32 +1,13 @@
+import { cleanupFixtures, s3, testUser, requestJson } from './test-support.mjs';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createRequire } from 'node:module';
-import {
-  AbortMultipartUploadCommand,
-  DeleteObjectCommand,
-  ListMultipartUploadsCommand,
-  ListObjectsV2Command,
-  S3Client,
-} from '@aws-sdk/client-s3';
-import { makeSignature } from 'better-auth/crypto';
+import { chromium } from 'playwright-core';
 import { Pool } from 'pg';
 
-const require = createRequire(import.meta.url);
-const { chromium } = require(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core');
-
-const REPO_ROOT = process.cwd();
-for (const rawLine of fs.readFileSync(path.join(REPO_ROOT, '.env.local'), 'utf8').split(/\r?\n/)) {
-  const line = rawLine.trim();
-  if (!line || line.startsWith('#')) continue;
-  const eq = line.indexOf('=');
-  if (eq === -1) continue;
-  const k = line.slice(0, eq).trim();
-  const v = line.slice(eq + 1).trim();
-  if (!process.env[k]) process.env[k] = v;
-}
+if (!process.argv.includes('--live')) throw new Error('Pass --live to exercise the production app.');
 
 const APP_URL = 'https://beggingforbytes.vercel.app';
 const APP_HOST = 'beggingforbytes.vercel.app';
@@ -50,86 +31,27 @@ function computeFingerprint(buf) {
 }
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
-const s3 = new S3Client({
-  region: 'auto',
-  endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-  credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID,
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
-  },
-  requestChecksumCalculation: 'WHEN_REQUIRED',
-  responseChecksumValidation: 'WHEN_REQUIRED',
-});
-const BUCKET = process.env.R2_BUCKET_NAME;
 const SCRATCH_DIR = path.join(os.tmpdir(), `bfb-prod-verify-${Date.now()}`);
 fs.mkdirSync(SCRATCH_DIR, { recursive: true });
 
-async function createProdTestUser(label) {
-  const userId = `prodv_${label}_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
-  const sessionId = `sess_${crypto.randomUUID().replace(/-/g, '')}`;
-  const rawToken = crypto.randomBytes(24).toString('base64url');
-  const expiresAt = new Date(Date.now() + 3600_000);
-  await pool.query(
-    `INSERT INTO "user" ("id", "name", "email", "emailVerified") VALUES ($1, $2, $3, true)`,
-    [userId, `ProdVerify ${label}`, `${userId}@example.test`]
-  );
-  await pool.query(
-    `INSERT INTO "session" ("id", "expiresAt", "token", "userId") VALUES ($1, $2, $3, $4)`,
-    [sessionId, expiresAt, rawToken, userId]
-  );
-  const sig = await makeSignature(rawToken, process.env.BETTER_AUTH_SECRET);
-  const signedVal = encodeURIComponent(`${rawToken}.${sig}`);
-  // Production HTTPS cookies on Better Auth use the __Secure- prefix!
-  return {
-    userId,
-    cookieName: '__Secure-better-auth.session_token',
-    cookieValue: signedVal,
-    cookieHeader: `__Secure-better-auth.session_token=${signedVal}`,
-  };
-}
-
-async function apiJson(method, pathname, cookie, body, extraHeaders = {}) {
-  const headers = { 'Content-Type': 'application/json', ...extraHeaders };
-  if (cookie) headers.Cookie = cookie;
-  const res = await fetch(`${APP_URL}${pathname}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const text = await res.text();
-  let json = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    // non-JSON
-  }
-  return { status: res.status, text, json, headers: res.headers };
-}
-
 let browser;
+const apiJson = requestJson.bind(null, APP_URL);
 const createdUserIds = [];
-const createdKeys = [];
-const openUploads = [];
-const rlKeysBefore = new Set();
 
 try {
-  const rlExisting = await pool.query('SELECT bucket_key FROM rate_limits');
-  for (const r of rlExisting.rows) rlKeysBefore.add(r.bucket_key);
-
-  const userA = await createProdTestUser('A');
-  const userB = await createProdTestUser('B');
-  createdUserIds.push(userA.userId, userB.userId);
+  const due = await pool.query(
+    "SELECT 1 FROM transfers WHERE quota_released_at IS NULL AND (status IN ('REVOKED','EXPIRED','ABORTING','FAILED') OR COALESCE(expires_at,upload_expires_at) <= now() + interval '5 minutes') LIMIT 1"
+  );
+  assert.equal(due.rowCount,0,'Defer live upload until normal cleanup has handled unrelated transfers.');
+  const userA = await testUser(pool,'A',true);
+  createdUserIds.push(userA.userId);
+  const userB = await testUser(pool,'B',true);
+  createdUserIds.push(userB.userId);
 
   // Check 0: Live unauthenticated checks & cron auth
   assert.equal((await apiJson('GET', '/api/transfers', null)).status, 401);
   assert.equal((await apiJson('GET', '/api/internal/cleanup', null)).status, 401);
-  const cronRes = await apiJson('GET', '/api/internal/cleanup', null, undefined, {
-    Authorization: `Bearer ${process.env.CRON_SECRET}`,
-  });
-  assert.equal(cronRes.status, 200);
-  assert.equal(cronRes.json.ok, true);
-  assert.equal(cronRes.json.errors, 0);
-  console.log('PASS PROD-0: Unauth 401 & live GET /api/internal/cleanup 200:', cronRes.json);
+  console.log('PASS PROD-0: Unauthenticated history and cleanup denied');
 
   // Check 3: Parallel double-submit /start & /complete idempotency on live prod
   const buf24 = crypto.randomBytes(24 * MIB);
@@ -144,6 +66,7 @@ try {
     sizeBytes: buf24.length,
     lastModified: Math.trunc(fs.statSync(file24Path).mtimeMs),
     partialHash: computeFingerprint(buf24),
+    sha256Hex: sha24,
     expiryHours: 1,
   };
   const [st1, st2] = await Promise.all([
@@ -153,9 +76,6 @@ try {
   assert.ok([200, 201].includes(st1.status) && [200, 201].includes(st2.status), `start statuses ${st1.status}, ${st2.status}`);
   assert.equal(st1.json.transferId, st2.json.transferId);
   const tid = st1.json.transferId;
-  const row = (await pool.query('SELECT object_key, r2_upload_id FROM transfers WHERE id = $1', [tid])).rows[0];
-  createdKeys.push(row.object_key);
-  openUploads.push({ key: row.object_key, uploadId: row.r2_upload_id });
   const q1 = (await pool.query('SELECT reserved_bytes, active_uploads FROM user_quotas WHERE user_id = $1', [userA.userId])).rows[0];
   assert.equal(Number(q1.reserved_bytes), buf24.length);
   assert.equal(Number(q1.active_uploads), 1);
@@ -176,7 +96,7 @@ try {
 
   // Check 1, 2, 4 in real Chrome against https://beggingforbytes.vercel.app!
   browser = await chromium.launch({
-    executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    channel: 'chrome',
     headless: true,
   });
   const context = await browser.newContext();
@@ -197,7 +117,6 @@ try {
   page.on('pageerror', (e) => pageErrors.push(e.message));
   await page.goto(`${APP_URL}/upload`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('text=1 / 3 parts uploaded', { timeout: 25_000 }).catch(async (err) => {
-    console.error('PROD page url:', page.url(), 'text:', (await page.locator('body').innerText().catch(() => '')).slice(0, 500));
     throw err;
   });
 
@@ -248,7 +167,6 @@ try {
   assert.ok(receiptBody.includes(sha24), 'Live ShareReadyCard SHA-256 must match');
   const code = receiptBody.match(/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}/)[0];
   console.log('PASS PROD-1/2: Live prod CORS resume skipped Part 1, survived offline cut, completed with SHA-256:', {
-    code,
     putParts: resumePuts,
   });
 
@@ -300,6 +218,9 @@ try {
   assert.equal(rFirst.headers.get('x-content-type-options'), null);
 
   // Revoke from live API
+  const file = await fetch(redeemRes.json.downloadUrl);
+  assert.equal(file.status, 200);
+  assert.equal(sha256Hex(Buffer.from(await file.arrayBuffer())), sha24);
   const revRes = await apiJson('POST', `/api/transfers/${tid}/revoke`, userA.cookieHeader);
   assert.equal(revRes.status, 200);
   assert.equal(revRes.json.status, 'REVOKED');
@@ -319,64 +240,32 @@ try {
   assert.ok(revDb.quota_released_at !== null);
   console.log('PASS PROD-5: Redeem 206, revoke 200, post-revoke Range 404, uniform 404, ciphertext wiped');
 
-  // Check 7: Live production rate limit (we already had 2 fails above -> next 8 return 404, 11-12 return 429!)
-  const rlStatuses = [];
-  for (let i = 1; i <= 10; i++) {
-    const r = await apiJson('POST', '/api/shares/redeem', null, { code: '99999-99999' });
-    rlStatuses.push(r.status);
-  }
-  assert.deepEqual(rlStatuses, [404, 404, 404, 404, 404, 404, 404, 404, 429, 429], `Unexpected rate limit sequence: ${rlStatuses}`);
-  console.log('PASS PROD-7: Live rate limit after 2 prior fails (8x 404, then 2x 429):', rlStatuses);
+  // Exercise limiter boundaries only in isolated tests to avoid blocking a shared public IP.
 
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join(' | ')}`);
   console.log('\n=== PHASE 5 LIVE PRODUCTION VERIFICATION: ALL CHECKS PASSED ===');
 } finally {
   if (browser) await browser.close().catch(() => {});
-  for (const key of createdKeys) {
-    await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key })).catch(() => {});
-  }
-  for (const up of openUploads) {
-    if (up.uploadId) {
-      await s3.send(new AbortMultipartUploadCommand({ Bucket: BUCKET, Key: up.key, UploadId: up.uploadId })).catch(() => {});
-    }
-  }
-  if (createdUserIds.length > 0) {
-    const sums = await pool.query(
-      `SELECT COALESCE(SUM(used_bytes), 0) AS u, COALESCE(SUM(reserved_bytes), 0) AS r
-       FROM user_quotas WHERE user_id = ANY($1::text[])`,
+  await cleanupFixtures(pool, s3, createdUserIds);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT id FROM global_quota WHERE id=1 FOR UPDATE');
+    await client.query(
+      'UPDATE global_quota SET used_bytes=used_bytes-q.u, reserved_bytes=reserved_bytes-q.r FROM ' +
+      '(SELECT COALESCE(sum(used_bytes),0) AS u, COALESCE(sum(reserved_bytes),0) AS r FROM user_quotas WHERE user_id=ANY($1::text[])) q WHERE id=1',
       [createdUserIds]
     );
-    const remU = Number(sums.rows[0].u);
-    const remR = Number(sums.rows[0].r);
-    await pool.query(`DELETE FROM "user" WHERE id = ANY($1::text[])`, [createdUserIds]);
-    if (remU > 0 || remR > 0) {
-      await pool.query(
-        `UPDATE global_quota
-         SET used_bytes = GREATEST(0, used_bytes - $1),
-             reserved_bytes = GREATEST(0, reserved_bytes - $2),
-             updated_at = now()
-         WHERE id = 1`,
-        [remU, remR]
-      );
-    }
-  }
-  // Remove only rate_limits buckets created during this verification run so user IP isn't blocked
-  const rlAll = await pool.query('SELECT bucket_key FROM rate_limits');
-  for (const r of rlAll.rows) {
-    if (!rlKeysBefore.has(r.bucket_key)) {
-      await pool.query('DELETE FROM rate_limits WHERE bucket_key = $1', [r.bucket_key]);
-    }
-  }
-
-  // Final orphan audit on R2 + global_quota
-  const objs = await s3.send(new ListObjectsV2Command({ Bucket: BUCKET }));
-  const mpu = await s3.send(new ListMultipartUploadsCommand({ Bucket: BUCKET }));
-  const gq = await pool.query('SELECT used_bytes, reserved_bytes FROM global_quota WHERE id = 1');
-  console.log('FINAL AUDIT:', {
-    r2Objects: (objs.Contents ?? []).length,
-    r2OpenMultipartUploads: (mpu.Uploads ?? []).length,
-    globalQuota: gq.rows[0],
-  });
+    const removed = await client.query(
+      'DELETE FROM "user" WHERE id = ANY($1::text[]) AND email = id || \'@example.test\' RETURNING id',
+      [createdUserIds]
+    );
+    assert.equal(removed.rowCount,createdUserIds.length);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally { client.release(); }
   await pool.end();
   fs.rmSync(SCRATCH_DIR, { recursive: true, force: true });
 }

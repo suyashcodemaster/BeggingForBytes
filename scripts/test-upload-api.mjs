@@ -1,35 +1,13 @@
+import { recoveryChecks } from './recovery-checks.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import {
   AbortMultipartUploadCommand,
   CompleteMultipartUploadCommand,
-  DeleteObjectCommand,
   ListPartsCommand,
-  S3Client,
 } from '@aws-sdk/client-s3';
-import { makeSignature } from 'better-auth/crypto';
-import { Pool } from 'pg';
-
-function loadEnvFile(filePath) {
-  if (!fs.existsSync(filePath)) return;
-  for (const rawLine of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eq = line.indexOf('=');
-    if (eq === -1) continue;
-    const key = line.slice(0, eq).trim();
-    let val = line.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
-    }
-    if (!process.env[key]) process.env[key] = val;
-  }
-}
-
-loadEnvFile(path.resolve(process.cwd(), '.env.local'));
+import { cleanupFixtures, s3, testUser, waitForServer, isolatedDatabase, requestJson } from './test-support.mjs';
 
 const PORT = 3210;
 const BASE_URL = `http://localhost:${PORT}`;
@@ -38,66 +16,8 @@ const PART_SIZE = 8 * MIB;
 const md5Hex = (b) => crypto.createHash('md5').update(b).digest('hex');
 const sha256Hex = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
-const s3 = new S3Client({
-  region: 'auto',
-  endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-  credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID,
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
-  },
-  requestChecksumCalculation: 'WHEN_REQUIRED',
-  responseChecksumValidation: 'WHEN_REQUIRED',
-});
+const { pool, dispose } = await isolatedDatabase();
 const BUCKET = process.env.R2_BUCKET_NAME;
-
-async function createTestUserAndCookie(label) {
-  const userId = `test_${label}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-  const sessionId = `sess_${crypto.randomUUID().replace(/-/g, '')}`;
-  const rawToken = crypto.randomBytes(24).toString('base64url');
-  const expiresAt = new Date(Date.now() + 3600_000);
-
-  await pool.query(
-    `INSERT INTO "user" ("id", "name", "email", "emailVerified")
-     VALUES ($1, $2, $3, true)`,
-    [userId, `Test ${label}`, `${userId}@example.test`]
-  );
-  await pool.query(
-    `INSERT INTO "session" ("id", "expiresAt", "token", "userId")
-     VALUES ($1, $2, $3, $4)`,
-    [sessionId, expiresAt, rawToken, userId]
-  );
-
-  const signature = await makeSignature(rawToken, process.env.BETTER_AUTH_SECRET);
-  const signedCookieValue = encodeURIComponent(`${rawToken}.${signature}`);
-  return { userId, cookie: `better-auth.session_token=${signedCookieValue}` };
-}
-
-async function waitForServer(url, timeoutMs = 20_000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`${url}/login`);
-      if (r.status === 200) return;
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  throw new Error('Timed out waiting for Next.js test server');
-}
-
-async function apiJson(method, pathname, cookie, body) {
-  const headers = { 'Content-Type': 'application/json' };
-  if (cookie) headers.Cookie = cookie;
-  const res = await fetch(`${BASE_URL}${pathname}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const json = await res.json().catch(() => ({}));
-  return { status: res.status, json, headers: res.headers };
-}
 
 async function putPart(url, buffer) {
   const res = await fetch(url, {
@@ -106,27 +26,25 @@ async function putPart(url, buffer) {
     body: buffer,
   });
   if (res.status !== 200) {
-    const text = await res.text();
-    throw new Error(`Part PUT failed HTTP ${res.status}: ${text.slice(0, 300)}`);
+    throw new Error('Part PUT failed HTTP ' + res.status);
   }
   return (res.headers.get('etag') ?? '').replace(/^"|"$/g, '').toLowerCase();
 }
 
-const server = spawn('node', ['node_modules/next/dist/bin/next', 'start', '-p', String(PORT)], {
+const server = spawn('node', ['node_modules/next/dist/bin/next', 'start', '-H', '127.0.0.1', '-p', String(PORT)], {
   env: { ...process.env, BETTER_AUTH_URL: BASE_URL, NEXT_PUBLIC_APP_URL: BASE_URL },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 
+const apiJson = requestJson.bind(null, BASE_URL);
 const createdUserIds = [];
-const createdTransferObjectKeys = [];
-const createdOpenUploads = [];
 
 try {
-  await waitForServer(BASE_URL);
+  await waitForServer(BASE_URL, server);
   console.log('Test server ready on', BASE_URL);
 
-  const userA = await createTestUserAndCookie('A');
-  const userB = await createTestUserAndCookie('B');
+  const userA = await testUser(pool,'A');
+  const userB = await testUser(pool,'B');
   createdUserIds.push(userA.userId, userB.userId);
 
   const gBeforeRes = await pool.query('SELECT used_bytes, reserved_bytes FROM global_quota WHERE id = 1');
@@ -162,15 +80,13 @@ try {
     expiryHours: 24,
   };
   const [s1, s2] = await Promise.all([
-    apiJson('POST', '/api/uploads/start', userA.cookie, startBody1),
-    apiJson('POST', '/api/uploads/start', userA.cookie, startBody1),
+    apiJson('POST', '/api/uploads/start', userA.cookieHeader, startBody1),
+    apiJson('POST', '/api/uploads/start', userA.cookieHeader, startBody1),
   ]);
   assert.ok([200, 201].includes(s1.status) && [200, 201].includes(s2.status), 'Both /start must succeed');
   assert.equal(s1.json.transferId, s2.json.transferId, 'Idempotent /start must return same transferId');
   const tid1 = s1.json.transferId;
   const row1 = (await pool.query('SELECT object_key, r2_upload_id, write_id FROM transfers WHERE id = $1', [tid1])).rows[0];
-  createdTransferObjectKeys.push(row1.object_key);
-  createdOpenUploads.push({ key: row1.object_key, uploadId: row1.r2_upload_id });
 
   const qAfter1 = (await pool.query('SELECT used_bytes, reserved_bytes, active_uploads FROM user_quotas WHERE user_id = $1', [userA.userId])).rows[0];
   assert.equal(Number(qAfter1.reserved_bytes), file20.length, 'Quota reserved once');
@@ -185,8 +101,8 @@ try {
   const oldUploadId = row1.r2_upload_id;
   await pool.query('UPDATE transfers SET r2_upload_id = NULL WHERE id = $1', [tid1]);
   const [rep1, rep2] = await Promise.all([
-    apiJson('POST', '/api/uploads/start', userA.cookie, startBody1),
-    apiJson('POST', '/api/uploads/start', userA.cookie, startBody1),
+    apiJson('POST', '/api/uploads/start', userA.cookieHeader, startBody1),
+    apiJson('POST', '/api/uploads/start', userA.cookieHeader, startBody1),
   ]);
   assert.equal(rep1.status, 200);
   assert.equal(rep2.status, 200);
@@ -195,12 +111,11 @@ try {
   assert.ok(winningUploadId && winningUploadId !== oldUploadId, 'Must persist new r2_upload_id');
   await s3.send(new ListPartsCommand({ Bucket: BUCKET, Key: row1.object_key, UploadId: winningUploadId }));
   await s3.send(new AbortMultipartUploadCommand({ Bucket: BUCKET, Key: row1.object_key, UploadId: oldUploadId })).catch(() => {});
-  createdOpenUploads[0].uploadId = winningUploadId;
   console.log('PASS 3 (Fix 7): Concurrent /start replay without r2_upload_id -> single winning uploadId saved & verified');
 
   // 4. Concurrent upload limit (userA already has 1 active upload; fire 2 more -> 1 succeeds, 1 gets 429)
   const makeStart = (name) =>
-    apiJson('POST', '/api/uploads/start', userA.cookie, {
+    apiJson('POST', '/api/uploads/start', userA.cookieHeader, {
       idempotencyKey: crypto.randomUUID(),
       filename: name,
       sizeBytes: 8 * MIB,
@@ -215,16 +130,15 @@ try {
   const loser = c1.status === 429 ? c1 : c2;
   assert.equal(loser.json.error, 'CONCURRENT_UPLOAD_LIMIT');
   const tid2 = winner.json.transferId;
-  const row2 = (await pool.query('SELECT object_key, r2_upload_id FROM transfers WHERE id = $1', [tid2])).rows[0];
-  createdOpenUploads.push({ key: row2.object_key, uploadId: row2.r2_upload_id });
+
   console.log('PASS 4: Concurrent limit enforced (max 2 active uploads):', { statuses: cStatuses, rejectedCode: loser.json.error });
 
   // 5. Fix 6: Sign max 3 URLs, 15-min expiry, cap total_parts * 10 + 50 (= 80 for 3 parts)
-  const sign4 = await apiJson('POST', `/api/uploads/${tid1}/parts/sign`, userA.cookie, {
+  const sign4 = await apiJson('POST', `/api/uploads/${tid1}/parts/sign`, userA.cookieHeader, {
     partNumbers: [1, 2, 3, 1],
   });
   assert.equal(sign4.status, 400);
-  const sign3 = await apiJson('POST', `/api/uploads/${tid1}/parts/sign`, userA.cookie, {
+  const sign3 = await apiJson('POST', `/api/uploads/${tid1}/parts/sign`, userA.cookieHeader, {
     partNumbers: [1, 2, 3],
   });
   assert.equal(sign3.status, 200);
@@ -235,12 +149,12 @@ try {
 
   // Test cap boundary (3 * 10 + 50 = 80)
   await pool.query('UPDATE transfers SET presign_calls_count = 79 WHERE id = $1', [tid1]);
-  const signOver = await apiJson('POST', `/api/uploads/${tid1}/parts/sign`, userA.cookie, {
+  const signOver = await apiJson('POST', `/api/uploads/${tid1}/parts/sign`, userA.cookieHeader, {
     partNumbers: [1, 2],
   });
   assert.equal(signOver.status, 429);
   assert.equal(signOver.json.error, 'PRESIGN_LIMIT_EXCEEDED');
-  const signExactCap = await apiJson('POST', `/api/uploads/${tid1}/parts/sign`, userA.cookie, {
+  const signExactCap = await apiJson('POST', `/api/uploads/${tid1}/parts/sign`, userA.cookieHeader, {
     partNumbers: [1],
   });
   assert.equal(signExactCap.status, 200);
@@ -258,7 +172,7 @@ try {
   console.log('PASS 6: Uploaded 20 MiB (3 parts) directly to R2; ETags match MD5');
 
   // 7. Fix 5: Tampered MD5 in /complete -> 422 INTEGRITY_CHECK_FAILED with badParts, upload NOT aborted!
-  const badComplete = await apiJson('POST', `/api/uploads/${tid1}/complete`, userA.cookie, {
+  const badComplete = await apiJson('POST', `/api/uploads/${tid1}/complete`, userA.cookieHeader, {
     sha256Hex: fileHash,
     parts: [
       partsPayload[0],
@@ -271,7 +185,7 @@ try {
   assert.equal(badComplete.json.details.badParts[0].partNumber, 2);
   assert.equal(badComplete.json.details.badParts[0].reason, 'ETAG_MISMATCH');
 
-  const partsAfterBad = await apiJson('GET', `/api/uploads/${tid1}/parts`, userA.cookie);
+  const partsAfterBad = await apiJson('GET', `/api/uploads/${tid1}/parts`, userA.cookieHeader);
   assert.equal(partsAfterBad.status, 200);
   assert.equal(partsAfterBad.json.status, 'INITIATED');
   assert.equal(partsAfterBad.json.uploadedParts.length, 3, 'All 3 parts must still exist (not aborted)');
@@ -279,7 +193,7 @@ try {
 
   // 8. Fix 4: COMPLETING row must still be readable via GET /api/uploads/[id]/parts
   await pool.query("UPDATE transfers SET status = 'COMPLETING' WHERE id = $1", [tid1]);
-  const partsCompleting = await apiJson('GET', `/api/uploads/${tid1}/parts`, userA.cookie);
+  const partsCompleting = await apiJson('GET', `/api/uploads/${tid1}/parts`, userA.cookieHeader);
   assert.equal(partsCompleting.status, 200);
   assert.equal(partsCompleting.json.status, 'COMPLETING');
   assert.equal(partsCompleting.json.uploadedParts.length, 3);
@@ -300,9 +214,9 @@ try {
   // Now DB is still COMPLETING with r2_upload_id pointing to a completed upload (ListParts => NoSuchUpload!)
   // Fire 3 concurrent /complete calls to ALSO test Fix 3 simultaneously!
   const [fin1, fin2, fin3] = await Promise.all([
-    apiJson('POST', `/api/uploads/${tid1}/complete`, userA.cookie, { sha256Hex: fileHash, parts: partsPayload }),
-    apiJson('POST', `/api/uploads/${tid1}/complete`, userA.cookie, { sha256Hex: fileHash, parts: partsPayload }),
-    apiJson('POST', `/api/uploads/${tid1}/complete`, userA.cookie, { sha256Hex: fileHash, parts: partsPayload }),
+    apiJson('POST', `/api/uploads/${tid1}/complete`, userA.cookieHeader, { sha256Hex: fileHash, parts: partsPayload }),
+    apiJson('POST', `/api/uploads/${tid1}/complete`, userA.cookieHeader, { sha256Hex: fileHash, parts: partsPayload }),
+    apiJson('POST', `/api/uploads/${tid1}/complete`, userA.cookieHeader, { sha256Hex: fileHash, parts: partsPayload }),
   ]);
   assert.equal(fin1.status, 200);
   assert.equal(fin2.status, 200);
@@ -318,7 +232,6 @@ try {
   assert.equal(Number(qAfterComplete.reserved_bytes), 8 * MIB, 'only tid2 remains reserved');
   assert.equal(Number(qAfterComplete.active_uploads), 1, 'only tid2 remains active');
   console.log('PASS 9 (Fix 2 + Fix 3): NoSuchUpload reconciled via HeadObject & 3 concurrent /complete returned same code, quota moved once:', {
-    code: fin1.json.code,
     usedBytes: Number(qAfterComplete.used_bytes),
     reservedBytes: Number(qAfterComplete.reserved_bytes),
     activeUploads: Number(qAfterComplete.active_uploads),
@@ -333,16 +246,16 @@ try {
     ['GET', `/api/uploads/${tid1}/parts`],
   ];
   for (const [method, p, body] of crossChecks) {
-    const r = await apiJson(method, p, userB.cookie, body);
+    const r = await apiJson(method, p, userB.cookieHeader, body);
     assert.equal(r.status, 404, `Cross-user ${method} ${p} expected 404, got ${r.status}`);
   }
   console.log('PASS 10: Cross-user access returned 404 on all upload endpoints');
 
   // 11. Abort tid2 -> R2 aborted & reserved_bytes released, daily usage NOT refunded
-  const abortRes = await apiJson('POST', `/api/uploads/${tid2}/abort`, userA.cookie);
+  const abortRes = await apiJson('POST', `/api/uploads/${tid2}/abort`, userA.cookieHeader);
   assert.equal(abortRes.status, 200);
   assert.equal(abortRes.json.status, 'ABORTED');
-  const abortReplay = await apiJson('POST', `/api/uploads/${tid2}/abort`, userA.cookie);
+  const abortReplay = await apiJson('POST', `/api/uploads/${tid2}/abort`, userA.cookieHeader);
   assert.equal(abortReplay.status, 200);
 
   const qAfterAbort = (
@@ -360,7 +273,7 @@ try {
   console.log('PASS 11: Abort released reserved_bytes & active_uploads while keeping daily usage non-refunded');
 
   // 12. Fix 8: Opportunistic cleanup invoked via /start reclaims expired INITIATED, COMPLETING, ABORTING rows idempotently
-  const expStart1 = await apiJson('POST', '/api/uploads/start', userB.cookie, {
+  const expStart1 = await apiJson('POST', '/api/uploads/start', userB.cookieHeader, {
     idempotencyKey: crypto.randomUUID(),
     filename: 'expired-completing.bin',
     sizeBytes: 8 * MIB,
@@ -368,7 +281,7 @@ try {
     partialHash: 'c'.repeat(64),
     expiryHours: 1,
   });
-  const expStart2 = await apiJson('POST', '/api/uploads/start', userB.cookie, {
+  const expStart2 = await apiJson('POST', '/api/uploads/start', userB.cookieHeader, {
     idempotencyKey: crypto.randomUUID(),
     filename: 'expired-aborting.bin',
     sizeBytes: 8 * MIB,
@@ -389,7 +302,7 @@ try {
 
   // Trigger concurrent opportunistic cleanup via two simultaneous /start calls from User B
   const [cleanTrig1, cleanTrig2] = await Promise.all([
-    apiJson('POST', '/api/uploads/start', userB.cookie, {
+    apiJson('POST', '/api/uploads/start', userB.cookieHeader, {
       idempotencyKey: crypto.randomUUID(),
       filename: 'fresh-after-clean-1.bin',
       sizeBytes: 4 * MIB,
@@ -397,7 +310,7 @@ try {
       partialHash: 'e'.repeat(64),
       expiryHours: 1,
     }),
-    apiJson('POST', '/api/uploads/start', userB.cookie, {
+    apiJson('POST', '/api/uploads/start', userB.cookieHeader, {
       idempotencyKey: crypto.randomUUID(),
       filename: 'fresh-after-clean-2.bin',
       sizeBytes: 4 * MIB,
@@ -408,7 +321,7 @@ try {
   ]);
   assert.ok(cleanTrig1.status === 201 && cleanTrig2.status === 201, `Expected both 201 after cleanup, got ${cleanTrig1.status}, ${cleanTrig2.status}`);
   for (const ct of [cleanTrig1, cleanTrig2]) {
-    await apiJson('POST', `/api/uploads/${ct.json.transferId}/abort`, userB.cookie);
+    await apiJson('POST', `/api/uploads/${ct.json.transferId}/abort`, userB.cookieHeader);
   }
   const bRows = (
     await pool.query('SELECT status, quota_released_at FROM transfers WHERE id = ANY($1::uuid[]) ORDER BY filename', [
@@ -427,7 +340,7 @@ try {
     userBActive: Number(bQuota.active_uploads),
   });
 
-  // Reset global_quota adjustment check happens after cleanup in finally
+  await recoveryChecks({apiJson,pool,s3,user:userB,putPart});
   console.log('\n=== PHASE 2 INTEGRATION SUITE: ALL 12 CHECKS PASSED ===');
 
   // Verify global_quota reflects exact remaining tid1 used bytes (before teardown)
@@ -440,39 +353,6 @@ try {
   });
 } finally {
   server.kill('SIGTERM');
-
-  // Clean up R2 test objects and open multipart uploads
-  for (const key of createdTransferObjectKeys) {
-    await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key })).catch(() => {});
-  }
-  for (const up of createdOpenUploads) {
-    if (up.uploadId) {
-      await s3
-        .send(new AbortMultipartUploadCommand({ Bucket: BUCKET, Key: up.key, UploadId: up.uploadId }))
-        .catch(() => {});
-    }
-  }
-
-  // Delete test users (cascades to sessions, quotas, daily usage, transfers) and adjust global_quota
-  if (createdUserIds.length > 0) {
-    const sums = await pool.query(
-      `SELECT COALESCE(SUM(used_bytes), 0) AS u, COALESCE(SUM(reserved_bytes), 0) AS r
-       FROM user_quotas WHERE user_id = ANY($1::text[])`,
-      [createdUserIds]
-    );
-    const remU = Number(sums.rows[0].u);
-    const remR = Number(sums.rows[0].r);
-    await pool.query(`DELETE FROM "user" WHERE id = ANY($1::text[])`, [createdUserIds]);
-    if (remU > 0 || remR > 0) {
-      await pool.query(
-        `UPDATE global_quota
-         SET used_bytes = GREATEST(0, used_bytes - $1),
-             reserved_bytes = GREATEST(0, reserved_bytes - $2),
-             updated_at = now()
-         WHERE id = 1`,
-        [remU, remR]
-      );
-    }
-  }
-  await pool.end();
+  await cleanupFixtures(pool, s3, createdUserIds);
+  await dispose();
 }

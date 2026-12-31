@@ -24,7 +24,7 @@ export async function GET(request: Request) {
 
   const summary = await runCleanup({ limit: 100 });
   return NextResponse.json(
-    { ok: true, ...summary },
-    { status: 200, headers: { 'Cache-Control': 'private, no-store' } }
+    { ok: summary.errors === 0, ...summary },
+    { status: summary.errors ? 503 : 200, headers: { 'Cache-Control': 'private, no-store' } }
   );
 }

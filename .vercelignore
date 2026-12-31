@@ -1,0 +1,15 @@
+.env*
+client_secret*.json
+credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+.dev.vars*
+tmp/
+test-results/
+playwright-report/
+PLAN.md
+CORRECTIONS.md
+*.log
+*.tsbuildinfo

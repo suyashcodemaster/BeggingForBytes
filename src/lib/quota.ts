@@ -55,10 +55,11 @@ export async function lockQuotaLedgers(client: PoolClient, userId: string) {
 export async function reserveQuota(
   client: PoolClient,
   userId: string,
-  sizeBytes: number
+  sizeBytes: number,
+  ledger: Awaited<ReturnType<typeof lockQuotaLedgers>>
 ): Promise<{ ok: true } | { ok: false; code: ReserveFailureCode; status: number; message: string }> {
   const size = BigInt(sizeBytes);
-  const ledger = await lockQuotaLedgers(client, userId);
+
 
   if (ledger.globalUsed + ledger.globalReserved + size > BigInt(GLOBAL_STORAGE_LIMIT_BYTES)) {
     return {
@@ -143,7 +144,7 @@ export async function commitReservedToUsedLocked(
 ): Promise<void> {
   await client.query(
     `UPDATE global_quota
-     SET reserved_bytes = GREATEST(0, reserved_bytes - $1),
+     SET reserved_bytes = reserved_bytes - $1,
          used_bytes = used_bytes + $1,
          updated_at = now()
      WHERE id = 1`,
@@ -151,9 +152,9 @@ export async function commitReservedToUsedLocked(
   );
   await client.query(
     `UPDATE user_quotas
-     SET reserved_bytes = GREATEST(0, reserved_bytes - $1),
+     SET reserved_bytes = reserved_bytes - $1,
          used_bytes = used_bytes + $1,
-         active_uploads = GREATEST(0, active_uploads - 1),
+         active_uploads = active_uploads - 1,
          updated_at = now()
      WHERE user_id = $2`,
     [sizeBytes, userId]
@@ -171,15 +172,15 @@ export async function releaseReservedLocked(
 ): Promise<void> {
   await client.query(
     `UPDATE global_quota
-     SET reserved_bytes = GREATEST(0, reserved_bytes - $1),
+     SET reserved_bytes = reserved_bytes - $1,
          updated_at = now()
      WHERE id = 1`,
     [sizeBytes]
   );
   await client.query(
     `UPDATE user_quotas
-     SET reserved_bytes = GREATEST(0, reserved_bytes - $1),
-         active_uploads = GREATEST(0, active_uploads - 1),
+     SET reserved_bytes = reserved_bytes - $1,
+         active_uploads = active_uploads - 1,
          updated_at = now()
      WHERE user_id = $2`,
     [sizeBytes, userId]
@@ -197,14 +198,14 @@ export async function releaseUsedLocked(
 ): Promise<void> {
   await client.query(
     `UPDATE global_quota
-     SET used_bytes = GREATEST(0, used_bytes - $1),
+     SET used_bytes = used_bytes - $1,
          updated_at = now()
      WHERE id = 1`,
     [sizeBytes]
   );
   await client.query(
     `UPDATE user_quotas
-     SET used_bytes = GREATEST(0, used_bytes - $1),
+     SET used_bytes = used_bytes - $1,
          updated_at = now()
      WHERE user_id = $2`,
     [sizeBytes, userId]

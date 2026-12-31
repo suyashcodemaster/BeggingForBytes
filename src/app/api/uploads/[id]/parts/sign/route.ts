@@ -74,6 +74,7 @@ export async function POST(
      WHERE id = $2
        AND user_id = $3
        AND status IN ('INITIATED', 'COMPLETING')
+       AND upload_expires_at > now() AND quota_released_at IS NULL
        AND presign_calls_count + $1 <= $4
      RETURNING presign_calls_count`,
     [partNumbers.length, row.id, userId, maxAllowed]

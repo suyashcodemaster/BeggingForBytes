@@ -46,7 +46,7 @@ export function UploadWorkspace() {
   ].includes(uploader.phase);
 
   useEffect(() => {
-    if (uploader.phase === 'COMPLETED' || uploader.phase === 'ABORTED') {
+    if (['COMPLETED','ABORTED','ERROR'].includes(uploader.phase)) {
       setResumeRefreshKey((k) => k + 1);
     }
   }, [uploader.phase]);
@@ -159,7 +159,7 @@ export function UploadWorkspace() {
                   onClick={uploader.retryFailedParts}
                   className="min-h-[36px] px-3 bg-ink-primary text-canvas rounded-[2px] text-xs font-medium cursor-pointer"
                 >
-                  Retry affected parts
+                  Retry upload
                 </button>
               )}
             </div>
@@ -340,7 +340,7 @@ export function UploadWorkspace() {
           <div className="pt-2 border-t border-border-muted flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={uploader.phase === 'CANCELING'}
+              disabled={['CANCELING','INITIATING','FINALIZING'].includes(uploader.phase)}
               onClick={() => uploader.cancelUpload()}
               className="min-h-[40px] px-4 border border-danger/40 text-danger hover:bg-danger-bg disabled:opacity-50 rounded-[2px] text-sm font-medium cursor-pointer"
             >

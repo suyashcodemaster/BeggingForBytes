@@ -28,8 +28,13 @@ export function apiError(
 export async function requireSession(): Promise<
   { session: AuthSession; response?: never } | { session?: never; response: NextResponse }
 > {
+  const h = await headers();
+  if (h.get('sec-fetch-site') === 'cross-site' || (h.has('origin') &&
+      ![process.env.BETTER_AUTH_URL, process.env.NEXT_PUBLIC_APP_URL].some(url => url && new URL(url).origin === h.get('origin')))) {
+    return { response: apiError(403, 'INVALID_ORIGIN', 'Open this app directly to manage transfers.') };
+  }
   const session = await getAuth().api.getSession({
-    headers: await headers(),
+    headers: h,
   });
   if (!session) {
     return {
@@ -41,7 +46,22 @@ export async function requireSession(): Promise<
 
 export async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
   try {
-    const parsed = await request.json();
+    if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) return null;
+    const reader = request.body?.getReader();
+    if (!reader) return null;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let body = '';
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if ((size += value.byteLength) > 16384) {
+        await reader.cancel();
+        return null;
+      }
+      body += decoder.decode(value, { stream: true });
+    }
+    const parsed = JSON.parse(body + decoder.decode());
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return null;
     }

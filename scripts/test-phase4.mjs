@@ -1,31 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
-import { createRequire } from 'node:module';
+import { chromium } from 'playwright-core';
 import {
-  AbortMultipartUploadCommand,
-  DeleteObjectCommand,
   PutObjectCommand,
-  S3Client,
 } from '@aws-sdk/client-s3';
-import { makeSignature } from 'better-auth/crypto';
-import { Pool } from 'pg';
-
-const require = createRequire(import.meta.url);
-const { chromium } = require(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core');
+import { cleanupFixtures, s3, testUser, waitForServer, isolatedDatabase, requestJson } from './test-support.mjs';
 
 const REPO_ROOT = process.cwd();
-for (const rawLine of fs.readFileSync(path.join(REPO_ROOT, '.env.local'), 'utf8').split(/\r?\n/)) {
-  const line = rawLine.trim();
-  if (!line || line.startsWith('#')) continue;
-  const eq = line.indexOf('=');
-  if (eq === -1) continue;
-  const k = line.slice(0, eq).trim();
-  const v = line.slice(eq + 1).trim();
-  if (!process.env[k]) process.env[k] = v;
-}
 
 const PORT = 3220;
 const BASE_URL = `http://localhost:${PORT}`;
@@ -34,86 +17,25 @@ const PART_SIZE = 8 * MIB;
 const md5Hex = (b) => crypto.createHash('md5').update(b).digest('hex');
 const sha256Hex = (b) => crypto.createHash('sha256').update(b).digest('hex');
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
-const s3 = new S3Client({
-  region: 'auto',
-  endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-  credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID,
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
-  },
-  requestChecksumCalculation: 'WHEN_REQUIRED',
-  responseChecksumValidation: 'WHEN_REQUIRED',
-});
+const { pool, dispose } = await isolatedDatabase();
 const BUCKET = process.env.R2_BUCKET_NAME;
 
-async function waitForServer(url, timeoutMs = 25_000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    try {
-      const r = await fetch(`${url}/s`);
-      if (r.status === 200) return;
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  throw new Error('Timed out waiting for Next.js server');
-}
-
-async function createTestUser(label) {
-  const userId = `test_p4_${label}_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
-  const sessionId = `sess_${crypto.randomUUID().replace(/-/g, '')}`;
-  const rawToken = crypto.randomBytes(24).toString('base64url');
-  const expiresAt = new Date(Date.now() + 3600_000);
-  await pool.query(
-    `INSERT INTO "user" ("id", "name", "email", "emailVerified") VALUES ($1, $2, $3, true)`,
-    [userId, `Test P4 ${label}`, `${userId}@example.test`]
-  );
-  await pool.query(
-    `INSERT INTO "session" ("id", "expiresAt", "token", "userId") VALUES ($1, $2, $3, $4)`,
-    [sessionId, expiresAt, rawToken, userId]
-  );
-  const sig = await makeSignature(rawToken, process.env.BETTER_AUTH_SECRET);
-  const cookieValue = encodeURIComponent(`${rawToken}.${sig}`);
-  return { userId, cookieValue, cookieHeader: `better-auth.session_token=${cookieValue}` };
-}
-
-async function apiJson(method, pathname, cookie, body, extraHeaders = {}) {
-  const headers = { 'Content-Type': 'application/json', ...extraHeaders };
-  if (cookie) headers.Cookie = cookie;
-  const res = await fetch(`${BASE_URL}${pathname}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const text = await res.text();
-  let json = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    // non-JSON
-  }
-  return { status: res.status, text, json, headers: res.headers };
-}
-
-const server = spawn('node', [path.join(REPO_ROOT, 'node_modules/next/dist/bin/next'), 'start', '-p', String(PORT)], {
+const server = spawn('node', ['--import', './scripts/fail-delete-once.mjs', path.join(REPO_ROOT, 'node_modules/next/dist/bin/next'), 'start', '-H', '127.0.0.1', '-p', String(PORT)], {
   cwd: REPO_ROOT,
   env: { ...process.env, BETTER_AUTH_URL: BASE_URL, NEXT_PUBLIC_APP_URL: BASE_URL },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 
 let browser;
+const apiJson = requestJson.bind(null, BASE_URL);
 const createdUserIds = [];
-const createdKeys = [];
-const openUploads = [];
 
 try {
-  await waitForServer(BASE_URL);
+  await waitForServer(BASE_URL, server);
   console.log('Test server ready on', BASE_URL);
 
-  const userA = await createTestUser('A');
-  const userB = await createTestUser('B');
+  const userA = await testUser(pool,'p4_A');
+  const userB = await testUser(pool,'p4_B');
   createdUserIds.push(userA.userId, userB.userId);
 
   // 1. Unauthenticated cron & transfer endpoints -> 401
@@ -142,9 +64,6 @@ try {
   });
   assert.equal(startRes.status, 201);
   const tid = startRes.json.transferId;
-  const dbRow = (await pool.query('SELECT object_key, r2_upload_id FROM transfers WHERE id = $1', [tid])).rows[0];
-  createdKeys.push(dbRow.object_key);
-  openUploads.push({ key: dbRow.object_key, uploadId: dbRow.r2_upload_id });
 
   const signRes = await apiJson('POST', `/api/uploads/${tid}/parts/sign`, userA.cookieHeader, {
     partNumbers: [1, 2],
@@ -170,7 +89,7 @@ try {
   });
   assert.equal(compRes.status, 200);
   const code = compRes.json.code;
-  console.log('PASS 2: Uploaded & completed real 12 MiB share:', { transferId: tid, code });
+  console.log('PASS 2: Uploaded & completed real 12 MiB share:', { transferId: tid });
 
   // 3. Cross-user 404 checks
   assert.equal((await apiJson('GET', `/api/transfers/${tid}/code`, userB.cookieHeader)).status, 404);
@@ -188,7 +107,7 @@ try {
 
   // 5. Incognito browser /s#CODE redemption + Range download + SHA-256 + Fallback 2 headers check
   browser = await chromium.launch({
-    executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    channel: 'chrome',
     headless: true,
   });
   const anonCtx = await browser.newContext();
@@ -245,34 +164,20 @@ try {
     },
   ]);
   const dashPage = await dashCtx.newPage();
-  let revokeCalls = 0;
-  await dashPage.route(`**/api/transfers/${tid}/revoke`, async (route) => {
-    revokeCalls += 1;
-    if (revokeCalls === 1) {
-      await route.fulfill({
-        status: 502,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          error: 'REVOKE_INCOMPLETE',
-          message: 'Access code was revoked, but storage deletion could not be confirmed yet.',
-          details: { transferId: tid, status: 'REVOKED', storageReclaimed: false, revokeIncomplete: true },
-        }),
-      });
-    } else {
-      await route.continue();
-    }
-  });
-
   await dashPage.goto(`${BASE_URL}/dashboard`, { waitUntil: 'networkidle' });
   await dashPage.waitForSelector('text=dispatch-12m.bin', { timeout: 10_000 });
   await dashPage.locator('button:visible', { hasText: 'Revoke' }).first().click();
   await dashPage.waitForSelector('text=REVOKE INCOMPLETE', { timeout: 10_000 });
   await dashPage.waitForSelector('text=Retry revoke', { timeout: 10_000 });
+  const pending = (await pool.query("SELECT status, quota_released_at, code_ciphertext FROM transfers WHERE id=$1", [tid])).rows[0];
+  assert.deepEqual(pending, { status: 'REVOKED', quota_released_at: null, code_ciphertext: null });
+  assert.equal((await apiJson('POST','/api/shares/redeem',null,{code},{'x-real-ip':'198.51.100.19'})).status,404);
+  assert.equal((await fetch(dlUrl,{headers:{Range:'bytes=0-0'}})).status,206);
   console.log('PASS 6a: Dashboard displayed REVOKE INCOMPLETE + Retry revoke on 502');
 
   await dashPage.locator('button:visible', { hasText: 'Retry revoke' }).first().click();
   await dashPage.waitForSelector('text=REVOKED', { timeout: 10_000 });
-  await dashPage.unroute(`**/api/transfers/${tid}/revoke`);
+
   await dashCtx.close();
 
   // Confirm DB wiped ciphertext, object deleted, quota released
@@ -322,9 +227,9 @@ try {
   console.log('PASS 7 (Fix 9): Atomic rate limit statuses:', rlStatuses);
 
   // 8. Daily cron GET /api/internal/cleanup (expired COMPLETED + expired COMPLETING + expired ABORTING, idempotent)
+  const writeId = crypto.randomUUID();
   const expObjKey = `transfers/${userB.userId}/${crypto.randomUUID()}`;
-  createdKeys.push(expObjKey);
-  await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: expObjKey, Body: Buffer.alloc(1024, 7) }));
+  await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: expObjKey, Metadata: { 'write-id': writeId }, Body: Buffer.alloc(1024, 7) }));
 
   const expCompId = crypto.randomUUID();
   const expIncompId = crypto.randomUUID();
@@ -341,14 +246,14 @@ try {
     `INSERT INTO transfers (
        id, user_id, idempotency_key, status, filename, declared_size, total_parts,
        file_last_modified, partial_hash, object_key, expiry_hours, code_hmac,
-       code_ciphertext, code_iv, code_auth_tag, upload_expires_at, completed_at, expires_at
+       code_ciphertext, code_iv, code_auth_tag, upload_expires_at, completed_at, expires_at, write_id
      ) VALUES (
        $1, $2, $3, 'COMPLETED', 'old-share.bin', 1024, 1,
        0, $4, $5, 1, $6,
        '\\x0102'::bytea, '\\x0102030405060708090a0b0c'::bytea, '\\x0102030405060708090a0b0c0d0e0f10'::bytea,
-       now() - interval '2 hours', now() - interval '2 hours', now() - interval '5 minutes'
+       now() - interval '2 hours', now() - interval '2 hours', now() - interval '5 minutes', $7
      )`,
-    [expCompId, userB.userId, crypto.randomUUID(), 'a'.repeat(64), expObjKey, crypto.randomBytes(32).toString('hex')]
+    [expCompId, userB.userId, crypto.randomUUID(), 'a'.repeat(64), expObjKey, crypto.randomBytes(32).toString('hex'), writeId]
   );
   await pool.query(
     `INSERT INTO transfers (
@@ -391,35 +296,6 @@ try {
 } finally {
   if (browser) await browser.close().catch(() => {});
   server.kill('SIGTERM');
-
-  for (const key of createdKeys) {
-    await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key })).catch(() => {});
-  }
-  for (const up of openUploads) {
-    if (up.uploadId) {
-      await s3.send(new AbortMultipartUploadCommand({ Bucket: BUCKET, Key: up.key, UploadId: up.uploadId })).catch(() => {});
-    }
-  }
-  if (createdUserIds.length > 0) {
-    const sums = await pool.query(
-      `SELECT COALESCE(SUM(used_bytes), 0) AS u, COALESCE(SUM(reserved_bytes), 0) AS r
-       FROM user_quotas WHERE user_id = ANY($1::text[])`,
-      [createdUserIds]
-    );
-    const remU = Number(sums.rows[0].u);
-    const remR = Number(sums.rows[0].r);
-    await pool.query(`DELETE FROM "user" WHERE id = ANY($1::text[])`, [createdUserIds]);
-    if (remU > 0 || remR > 0) {
-      await pool.query(
-        `UPDATE global_quota
-         SET used_bytes = GREATEST(0, used_bytes - $1),
-             reserved_bytes = GREATEST(0, reserved_bytes - $2),
-             updated_at = now()
-         WHERE id = 1`,
-        [remU, remR]
-      );
-    }
-  }
-  await pool.query(`DELETE FROM rate_limits`);
-  await pool.end();
+  await cleanupFixtures(pool, s3, createdUserIds);
+  await dispose();
 }

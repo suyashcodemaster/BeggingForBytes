@@ -9,7 +9,7 @@ function requireHexSecret(envName: string, expectedBytes: number): Buffer {
     throw new Error(`Missing required secret environment variable: ${envName}`);
   }
   const buf = Buffer.from(raw, 'hex');
-  if (buf.length !== expectedBytes) {
+  if (raw.length !== 2 * expectedBytes || buf.length !== expectedBytes) {
     throw new Error(`${envName} must be a ${expectedBytes * 2}-character hex string (${expectedBytes} bytes).`);
   }
   return buf;

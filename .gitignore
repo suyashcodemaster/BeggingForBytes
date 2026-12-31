@@ -11,12 +11,21 @@ node_modules/
 .env
 .env.*
 !.env.example
+client_secret*.json
+credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+.dev.vars*
 
 # Testing / scratch
 /tmp/
 *.log
 npm-debug.log*
 .vercel/
+playwright-report/
+test-results/
 
 # OS & editor
 .DS_Store

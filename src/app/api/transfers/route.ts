@@ -6,7 +6,7 @@ import { getPool } from '@/lib/db';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(request: Request) {
   const session = await getAuth().api.getSession({
     headers: await headers(),
   });
@@ -18,6 +18,7 @@ export async function GET() {
     );
   }
 
+  const onlyPending = new URL(request.url).searchParams.get('pending') === '1';
   const pool = getPool();
   const userId = session.user.id;
 
@@ -30,10 +31,10 @@ export async function GET() {
          revoked_at, aborted_at, object_deleted_at, quota_released_at,
          (code_ciphertext IS NOT NULL AND status = 'COMPLETED' AND expires_at > now()) AS has_active_code
        FROM transfers
-       WHERE user_id = $1
-       ORDER BY created_at DESC
+       WHERE user_id = $1 AND (NOT $2 OR status IN ('INITIATED','COMPLETING','ABORTING'))
+       ORDER BY created_at DESC, id DESC
        LIMIT 100`,
-      [userId]
+      [userId, onlyPending]
     ),
     pool.query(
       `SELECT used_bytes, reserved_bytes, active_uploads
@@ -79,7 +80,7 @@ export async function GET() {
       revokedAt: r.revoked_at,
       abortedAt: r.aborted_at,
       storageReclaimed: Boolean(r.object_deleted_at),
-      revokeIncomplete: r.status === 'REVOKED' && !r.object_deleted_at,
+      revokeIncomplete: r.status === 'REVOKED' && (!r.object_deleted_at || !r.quota_released_at),
       hasActiveCode: Boolean(r.has_active_code),
     };
   });
@@ -98,5 +99,5 @@ export async function GET() {
       concurrentUploadLimit: 2,
     },
     transfers,
-  });
+  }, { headers: { 'Cache-Control': 'private, no-store' } });
 }

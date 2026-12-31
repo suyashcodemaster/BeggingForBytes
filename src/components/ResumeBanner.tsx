@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatBytes, formatTimestamp } from '@/lib/format';
 
 interface ActiveTransferItem {
@@ -27,22 +27,25 @@ export function ResumeBanner({ disabled, onResume, onRefreshKey }: ResumeBannerP
   const [cancelingId, setCancelingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const version = useRef(0);
   const loadActive = useCallback(async () => {
+    const request = ++version.current;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/transfers');
-      if (!res.ok) return;
+      const res = await fetch('/api/transfers?pending=1');
+      if (!res.ok) throw new Error();
       const data = await res.json();
       // Fix 4: include both INITIATED and COMPLETING rows that haven't expired yet
       const activeRaw = (data.transfers ?? []).filter(
         (t: { status: string; effectiveStatus: string }) =>
-          (t.status === 'INITIATED' || t.status === 'COMPLETING') && t.effectiveStatus !== 'EXPIRED'
+          t.status === 'ABORTING' || (t.status === 'INITIATED' || t.status === 'COMPLETING') && t.effectiveStatus !== 'EXPIRED'
       );
 
       // Fetch live server ListParts counts (max 2 active uploads per user)
       const enriched: ActiveTransferItem[] = await Promise.all(
         activeRaw.map(async (t: ActiveTransferItem) => {
+          if (t.status === 'ABORTING') return t;
           try {
             const pRes = await fetch(`/api/uploads/${t.id}/parts`);
             if (pRes.ok) {
@@ -59,16 +62,17 @@ export function ResumeBanner({ disabled, onResume, onRefreshKey }: ResumeBannerP
           return { ...t, uploadedPartsCount: null, uploadMissing: false };
         })
       );
-      setItems(enriched);
+      if (request === version.current) setItems(enriched);
     } catch {
-      setError('Could not check active uploads.');
+      if (request === version.current) setError('Could not check active uploads.');
     } finally {
-      setLoading(false);
+      if (request === version.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     loadActive();
+    return () => { version.current++; };
   }, [loadActive, onRefreshKey]);
 
   async function handleCancel(id: string) {
@@ -88,7 +92,10 @@ export function ResumeBanner({ disabled, onResume, onRefreshKey }: ResumeBannerP
     }
   }
 
-  if (loading || items.length === 0) return null;
+  if (loading || disabled) return null;
+  if (!items.length) return error && (
+    <div className="notice" role="alert">{error} <button className="underline" onClick={loadActive}>Try again</button></div>
+  );
 
   return (
     <section
@@ -126,7 +133,7 @@ export function ResumeBanner({ disabled, onResume, onRefreshKey }: ResumeBannerP
                   <p className="font-medium text-sm text-ink-primary break-all">{item.filename}</p>
                   <p className="text-xs font-mono tabular-nums text-ink-secondary mt-0.5">
                     {formatBytes(item.sizeBytes)} ·{' '}
-                    {item.uploadMissing
+                    {item.status === 'ABORTING' ? 'Waiting for storage' : item.uploadMissing
                       ? 'Pending final verification'
                       : item.uploadedPartsCount !== null
                         ? `${item.uploadedPartsCount} / ${item.totalParts} parts uploaded`
@@ -135,12 +142,12 @@ export function ResumeBanner({ disabled, onResume, onRefreshKey }: ResumeBannerP
                   </p>
                 </div>
                 <span className="px-2 py-0.5 bg-subtle border border-border-muted font-mono text-[11px] uppercase rounded-[2px] shrink-0">
-                  {item.status === 'COMPLETING' ? 'FINALIZING PENDING' : 'IN PROGRESS'}
+                  {item.status === 'ABORTING' ? 'CANCEL PENDING' : item.status === 'COMPLETING' ? 'FINALIZING PENDING' : 'IN PROGRESS'}
                 </span>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <label
+                {item.status !== 'ABORTING' && <label
                   className={`min-h-[40px] px-3.5 inline-flex items-center justify-center rounded-[2px] text-xs font-medium transition-colors ${
                     disabled || isCanceling
                       ? 'bg-subtle text-ink-secondary cursor-not-allowed'
@@ -158,7 +165,7 @@ export function ResumeBanner({ disabled, onResume, onRefreshKey }: ResumeBannerP
                       if (f) onResume(item.id, f);
                     }}
                   />
-                </label>
+                </label>}
 
                 <button
                   type="button"
@@ -166,7 +173,7 @@ export function ResumeBanner({ disabled, onResume, onRefreshKey }: ResumeBannerP
                   onClick={() => handleCancel(item.id)}
                   className="min-h-[40px] px-3.5 border border-danger/40 text-danger hover:bg-danger-bg disabled:opacity-50 rounded-[2px] text-xs font-medium cursor-pointer"
                 >
-                  {isCanceling ? 'Canceling...' : 'Cancel upload'}
+                  {isCanceling ? 'Canceling...' : item.status === 'ABORTING' ? 'Retry cancel' : 'Cancel upload'}
                 </button>
               </div>
             </li>

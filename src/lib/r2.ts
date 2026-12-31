@@ -35,6 +35,8 @@ export function getR2Client(): S3Client {
 
   const client = new S3Client({
     region: 'auto',
+    maxAttempts: 2,
+    requestHandler: { connectionTimeout: 5_000, requestTimeout: 12_000, throwOnRequestTimeout: true },
     endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
     credentials: { accessKeyId, secretAccessKey },
     // Fix 1: Required for Cloudflare R2 compatibility with AWS SDK v3.729+

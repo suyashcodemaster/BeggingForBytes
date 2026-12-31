@@ -2,13 +2,19 @@
   "name": "beggingforbytes",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "migrate": "node scripts/migrate.mjs",
-    "day1:r2": "node scripts/day1-r2-tests.mjs"
+    "day1:r2": "node scripts/day1-r2-tests.mjs",
+    "test": "node --test scripts/core.test.mjs",
+    "check": "npm run typecheck && npm test && node scripts/check-secrets.mjs --history",
+    "test:integration": "node scripts/test-upload-api.mjs && node scripts/test-upload-browser.mjs && node scripts/test-phase4.mjs",
+    "test:large": "node scripts/test-upload-browser.mjs --large",
+    "verify:prod": "node scripts/verify-prod.mjs --live"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1199.0",
@@ -28,7 +34,12 @@
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "axe-core": "^4.14.1",
+    "playwright-core": "^1.66.1",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.18.0"
   }
 }

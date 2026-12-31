@@ -1,8 +1,6 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import http2 from 'node:http2';
 import https from 'node:https';
-import path from 'node:path';
 import tls from 'node:tls';
 import {
   AbortMultipartUploadCommand,
@@ -17,24 +15,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
-function loadEnvFile(filePath) {
-  if (!fs.existsSync(filePath)) return;
-  const content = fs.readFileSync(filePath, 'utf8');
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const eqIdx = line.indexOf('=');
-    if (eqIdx === -1) continue;
-    const key = line.slice(0, eqIdx).trim();
-    let val = line.slice(eqIdx + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
-    }
-    if (!process.env[key]) process.env[key] = val;
-  }
-}
-
-loadEnvFile(path.resolve(process.cwd(), '.env.local'));
+process.loadEnvFile('.env.local');
 
 const required = ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET_NAME'];
 for (const key of required) {
@@ -67,20 +48,19 @@ function sendHttp11Put(urlStr, body, headers) {
     const req = https.request(
       {
         hostname: u.hostname,
+        agent: false,
         port: u.port || 443,
         path: u.pathname + u.search,
         method: 'PUT',
         headers,
       },
       (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        res.resume();
         res.on('end', () => {
           resolve({
             protocol: 'HTTP/1.1',
             status: res.statusCode,
             etag: res.headers.etag ?? null,
-            body: Buffer.concat(chunks).toString('utf8').slice(0, 400),
           });
         });
       }
@@ -96,6 +76,7 @@ function sendHttp11ChunkedPut(urlStr, body, extraHeaders = {}) {
     const req = https.request(
       {
         hostname: u.hostname,
+        agent: false,
         port: u.port || 443,
         path: u.pathname + u.search,
         method: 'PUT',
@@ -105,14 +86,12 @@ function sendHttp11ChunkedPut(urlStr, body, extraHeaders = {}) {
         },
       },
       (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        res.resume();
         res.on('end', () => {
           resolve({
             protocol: 'HTTP/1.1-chunked',
             status: res.statusCode,
             etag: res.headers.etag ?? null,
-            body: Buffer.concat(chunks).toString('utf8').slice(0, 400),
           });
         });
       }
@@ -136,18 +115,16 @@ function sendHttp2Put(urlStr, body, headers) {
       ...headers,
     });
     let responseHeaders = {};
-    const chunks = [];
     req.on('response', (hdrs) => {
       responseHeaders = hdrs;
     });
-    req.on('data', (c) => chunks.push(c));
+    req.resume();
     req.on('end', () => {
       client.close();
       resolve({
         protocol: 'HTTP/2',
         status: responseHeaders[':status'],
         etag: responseHeaders.etag ?? null,
-        body: Buffer.concat(chunks).toString('utf8').slice(0, 400),
       });
     });
     req.on('error', (err) => {

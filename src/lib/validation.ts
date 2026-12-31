@@ -46,30 +46,31 @@ export function isValidMd5Hex(value: unknown): value is string {
   return typeof value === 'string' && HEX_32_REGEX.test(value);
 }
 
-/**
- * Strips path separators, control characters, quotes, and trims to <= 255 UTF-8-safe chars.
- */
+/** One filename policy for display, resume, and both attachment header values. */
 export function sanitizeFilename(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
-  let name = raw
-    .replace(/\\/g, '/')
-    .split('/')
-    .pop() ?? '';
-  name = name
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+  const leaf = raw.replace(/\\/g, '/').split('/').pop() ?? '';
+  const name = leaf
+    .replace(/[\uD800-\uDFFF]/gu, '_')
+    .normalize('NFC')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, '')
     .replace(/["'<>:|?*]/g, '_')
-    .trim();
-  if (!name || name === '.' || name === '..') return null;
-  if (name.length > 255) {
-    const extIdx = name.lastIndexOf('.');
-    if (extIdx > 0 && name.length - extIdx <= 20) {
-      const ext = name.slice(extIdx);
-      name = name.slice(0, 255 - ext.length) + ext;
-    } else {
-      name = name.slice(0, 255);
-    }
+    .trim().replace(/[. ]+$/, '');
+  if (!name) return null;
+  const encoder = new TextEncoder();
+  const ext = name.match(/^.+(\.[^.]{1,20})$/u)?.[1] ?? '';
+  const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name);
+  const max = 255 - encoder.encode(ext).length - Number(reserved);
+  let bytes = 0;
+  let prefix = '';
+  for (const ch of name.slice(0, name.length - ext.length)) {
+    bytes += encoder.encode(ch).length;
+    if (bytes > max) break;
+    prefix += ch;
   }
-  return name;
+  const safe = (prefix + ext).replace(/[. ]+$/, '');
+  if (!safe) return null;
+  return reserved ? '_' + safe : safe;
 }
 
 function encodeRfc5987(value: string): string {
@@ -86,7 +87,7 @@ export function buildAttachmentHeader(filename: string): string {
   const safe = sanitizeFilename(filename) ?? 'download.bin';
   const asciiFallback = safe
     .replace(/[^\x20-\x7e]/g, '_')
-    .replace(/["\\;]/g, '_')
+    .replace(/["\\;%]/g, '_')
     .trim() || 'download.bin';
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeRfc5987(safe)}`;
 }
@@ -97,6 +98,7 @@ export interface StartUploadInput {
   sizeBytes: number;
   lastModified: number;
   partialHash: string;
+  sha256Hex?: string;
   expiryHours: 1 | 24;
 }
 
@@ -125,7 +127,7 @@ export function validateStartUploadBody(body: Record<string, unknown> | null): {
   const lastModified = body.lastModified;
   if (
     typeof lastModified !== 'number' ||
-    !Number.isFinite(lastModified) ||
+    !Number.isSafeInteger(lastModified) ||
     lastModified < 0
   ) {
     return { error: 'lastModified must be a non-negative timestamp in milliseconds.' };
@@ -134,6 +136,8 @@ export function validateStartUploadBody(body: Record<string, unknown> | null): {
   if (!isValidSha256Hex(partialHash)) {
     return { error: 'partialHash must be a 64-character hex SHA-256 string.' };
   }
+  const sha256Hex = body.sha256Hex;
+  if (sha256Hex !== undefined && !isValidSha256Hex(sha256Hex)) return { error: 'Invalid file SHA-256.' };
   const expiryHours = body.expiryHours;
   if (expiryHours !== 1 && expiryHours !== 24) {
     return { error: 'expiryHours must be 1 or 24.' };
@@ -143,8 +147,9 @@ export function validateStartUploadBody(body: Record<string, unknown> | null): {
       idempotencyKey: idempotencyKey.toLowerCase(),
       filename,
       sizeBytes,
-      lastModified: Math.trunc(lastModified),
+      lastModified,
       partialHash: partialHash.toLowerCase(),
+      sha256Hex: sha256Hex?.toLowerCase(),
       expiryHours,
     },
   };

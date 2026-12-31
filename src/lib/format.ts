@@ -1,3 +1,5 @@
+import { sanitizeFilename } from './validation';
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
@@ -35,21 +37,6 @@ export function formatTimestamp(iso: string | null | undefined): string {
   });
 }
 
-export function sanitizeClientFilename(raw: string): string {
-  let name = raw.replace(/\\/g, '/').split('/').pop() ?? '';
-  name = name
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
-    .replace(/["'<>:|?*]/g, '_')
-    .trim();
-  if (!name || name === '.' || name === '..') return 'file.bin';
-  if (name.length > 255) {
-    const extIdx = name.lastIndexOf('.');
-    if (extIdx > 0 && name.length - extIdx <= 20) {
-      const ext = name.slice(extIdx);
-      name = name.slice(0, 255 - ext.length) + ext;
-    } else {
-      name = name.slice(0, 255);
-    }
-  }
-  return name;
+export function sanitizeClientFilename(raw: string) {
+  return sanitizeFilename(raw) ?? 'file.bin';
 }

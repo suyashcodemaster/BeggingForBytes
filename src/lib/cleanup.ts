@@ -2,261 +2,122 @@ import { getPool, withTransaction } from './db';
 import { lockQuotaLedgers, releaseReservedLocked, releaseUsedLocked } from './quota';
 import { abortR2MultipartUpload, deleteR2Object, headR2Object } from './r2';
 
-export interface CleanupSummary {
-  expiredUploadsAborted: number;
-  expiredSharesDeleted: number;
-  unreleasedReclaimed: number;
-  rateLimitsDeleted: number;
-  errors: number;
+interface Retirement {
+  id: string;
+  user_id: string;
+  status: 'ABORTING' | 'REVOKED' | 'EXPIRED' | 'FAILED';
+  declared_size: string;
+  object_key: string;
+  write_id: string;
+  r2_upload_id: string | null;
+  completed_at: Date | null;
+  quota_released_at: Date | null;
 }
 
-/**
- * Fix 8: Idempotent cleanup with NO advisory lock.
- * Safe under concurrent cron/opportunistic invocations because:
- * - Every DB state transition re-checks status / quota_released_at IS NULL under row lock.
- * - Fixed lock order (global_quota -> user_quotas -> transfers) prevents deadlocks.
- * - Quota is released ONLY after R2 confirms abort/delete, and at most once.
- * - Invariant: completed_at IS NULL => reserved_bytes + active_uploads; completed_at IS NOT NULL => used_bytes.
- */
-export async function runCleanup(options?: { limit?: number }): Promise<CleanupSummary> {
-  const limit = Math.max(1, Math.min(100, options?.limit ?? 50));
-  const pool = getPool();
-  const summary: CleanupSummary = {
-    expiredUploadsAborted: 0,
-    expiredSharesDeleted: 0,
-    unreleasedReclaimed: 0,
-    rateLimitsDeleted: 0,
-    errors: 0,
-  };
+const fields = `id, user_id, status, declared_size, object_key, write_id,
+  r2_upload_id, completed_at, quota_released_at`;
 
-  // 1. Expired incomplete uploads (INITIATED, COMPLETING, ABORTING) — Fix 4
-  const staleRes = await pool.query<{
-    id: string;
-    user_id: string;
-    status: string;
-    declared_size: string;
-    object_key: string;
-    r2_upload_id: string | null;
-    write_id: string;
-  }>(
-    `SELECT id, user_id, status, declared_size, object_key, r2_upload_id, write_id
-     FROM transfers
-     WHERE status IN ('INITIATED', 'COMPLETING', 'ABORTING')
-       AND upload_expires_at <= now()
-     ORDER BY upload_expires_at ASC
-     LIMIT $1`,
-    [limit]
-  );
+// Callers commit a non-writable status before touching storage. A crash at any
+// point leaves a retryable row. Concurrent workers may repeat storage calls.
+async function reclaim(row: Retirement) {
+  if (row.quota_released_at) return false;
+  const { object_key: key, user_id: owner } = row;
+  if (row.r2_upload_id) await abortR2MultipartUpload(key, row.r2_upload_id);
 
-  for (const row of staleRes.rows) {
-    try {
-      if (row.r2_upload_id) {
-        await abortR2MultipartUpload(row.object_key, row.r2_upload_id);
-      }
-
-      // If a COMPLETING request finished writing to R2 just before timing out,
-      // remove the orphan object before releasing reserved quota.
-      let objectDeleted = false;
-      if (row.status === 'COMPLETING') {
-        const head = await headR2Object(row.object_key);
-        if (head.exists && head.writeId === row.write_id) {
-          await deleteR2Object(row.object_key);
-          objectDeleted = true;
-        }
-      }
-
-      const released = await withTransaction(async (client) => {
-        await lockQuotaLedgers(client, row.user_id);
-        const tRes = await client.query<{
-          status: string;
-          quota_released_at: Date | null;
-          completed_at: Date | null;
-        }>(
-          `SELECT status, quota_released_at, completed_at
-           FROM transfers
-           WHERE id = $1
-           FOR UPDATE`,
-          [row.id]
-        );
-        const current = tRes.rows[0];
-        if (
-          !current ||
-          !['INITIATED', 'COMPLETING', 'ABORTING'].includes(current.status) ||
-          current.completed_at !== null ||
-          current.quota_released_at !== null
-        ) {
-          return false;
-        }
-        await releaseReservedLocked(client, row.user_id, Number(row.declared_size));
-        await client.query(
-          `UPDATE transfers
-           SET status = CASE WHEN status = 'ABORTING' THEN 'ABORTED' ELSE 'EXPIRED' END,
-               r2_upload_id = NULL,
-               aborted_at = COALESCE(aborted_at, now()),
-               object_deleted_at = CASE WHEN $2 THEN COALESCE(object_deleted_at, now()) ELSE object_deleted_at END,
-               quota_released_at = now()
-           WHERE id = $1`,
-          [row.id, objectDeleted]
-        );
-        return true;
-      });
-
-      if (released) summary.expiredUploadsAborted += 1;
-    } catch {
-      summary.errors += 1;
-    }
+  // NoSuchUpload can also mean the last completion succeeded outside Postgres.
+  const head = await headR2Object(key);
+  if (head.exists) {
+    if (head.writeId !== row.write_id) throw new Error('Object ownership could not be confirmed');
+    await deleteR2Object(key);
+    if ((await headR2Object(key)).exists) throw new Error('Object still present');
   }
 
-  // 2. Expired COMPLETED shares — clear encrypted code first, then delete R2 object, then release used_bytes
-  const expiredRes = await pool.query<{
-    id: string;
-    user_id: string;
-    declared_size: string;
-    object_key: string;
-  }>(
-    `SELECT id, user_id, declared_size, object_key
-     FROM transfers
-     WHERE status = 'COMPLETED'
-       AND expires_at <= now()
-     ORDER BY expires_at ASC
-     LIMIT $1`,
-    [limit]
+  return withTransaction(async client => {
+    await lockQuotaLedgers(client, owner);
+    const released = await client.query(
+      `UPDATE transfers SET
+         status = CASE WHEN status = 'ABORTING' THEN 'ABORTED' ELSE status END,
+         aborted_at = CASE WHEN completed_at IS NULL THEN COALESCE(aborted_at, now()) ELSE aborted_at END,
+         r2_upload_id = NULL, object_deleted_at = now(), quota_released_at = now()
+       WHERE id = $1 AND user_id = $2 AND status = $3 AND quota_released_at IS NULL`,
+      [row.id, owner, row.status]
+    );
+    if (!released.rowCount) return false;
+    const release = row.completed_at ? releaseUsedLocked : releaseReservedLocked;
+    await release(client, owner, Number(row.declared_size));
+    return true;
+  });
+}
+
+export async function endTransfer(id: string, userId: string, action: 'abort' | 'revoke') {
+  const revoke = action === 'revoke';
+  const { rows: [row] } = await getPool().query<Retirement>(
+    `UPDATE transfers SET status = $3, code_ciphertext = NULL, code_iv = NULL, code_auth_tag = NULL,
+       revoked_at = CASE WHEN $3 = 'REVOKED' THEN COALESCE(revoked_at, now()) ELSE revoked_at END
+     WHERE id = $1 AND user_id = $2 AND status = ANY($4::text[]) AND quota_released_at IS NULL
+     RETURNING ${fields}`,
+    [id, userId, revoke ? 'REVOKED' : 'ABORTING',
+      revoke ? ['COMPLETED', 'REVOKED'] : ['INITIATED', 'COMPLETING', 'ABORTING']]
   );
-
-  for (const row of expiredRes.rows) {
-    try {
-      // Mark EXPIRED & erase code ciphertext immediately (blocks re-copy & redeem)
-      const transitioned = await pool.query(
-        `UPDATE transfers
-         SET status = 'EXPIRED',
-             code_ciphertext = NULL,
-             code_iv = NULL,
-             code_auth_tag = NULL
-         WHERE id = $1 AND status = 'COMPLETED' AND expires_at <= now()
-         RETURNING id`,
-        [row.id]
-      );
-      if (transitioned.rowCount === 0) continue;
-
-      await deleteR2Object(row.object_key);
-
-      const released = await withTransaction(async (client) => {
-        await lockQuotaLedgers(client, row.user_id);
-        const tRes = await client.query<{
-          status: string;
-          quota_released_at: Date | null;
-          completed_at: Date | null;
-        }>(
-          `SELECT status, quota_released_at, completed_at
-           FROM transfers
-           WHERE id = $1
-           FOR UPDATE`,
-          [row.id]
-        );
-        const current = tRes.rows[0];
-        if (!current || current.status !== 'EXPIRED' || current.quota_released_at !== null) {
-          return false;
-        }
-        if (current.completed_at !== null) {
-          await releaseUsedLocked(client, row.user_id, Number(row.declared_size));
-        } else {
-          await releaseReservedLocked(client, row.user_id, Number(row.declared_size));
-        }
-        await client.query(
-          `UPDATE transfers
-           SET object_deleted_at = COALESCE(object_deleted_at, now()),
-               quota_released_at = now()
-           WHERE id = $1`,
-          [row.id]
-        );
-        return true;
-      });
-
-      if (released) summary.expiredSharesDeleted += 1;
-    } catch {
-      summary.errors += 1;
-    }
+  if (!row) {
+    const { rows: [current] } = await getPool().query(
+      'SELECT status, quota_released_at, object_deleted_at FROM transfers WHERE id=$1 AND user_id=$2',
+      [id, userId]
+    );
+    if (!current) return 'missing';
+    if (current.status === (revoke ? 'REVOKED' : 'ABORTED') && current.quota_released_at &&
+        (!revoke || current.object_deleted_at)) return 'done';
+    return 'conflict';
   }
-
-  // 3. Unreleased REVOKED / EXPIRED / FAILED rows (e.g., transient R2 delete failure earlier)
-  const unreleasedRes = await pool.query<{
-    id: string;
-    user_id: string;
-    status: string;
-    declared_size: string;
-    object_key: string;
-    r2_upload_id: string | null;
-    completed_at: Date | null;
-    object_deleted_at: Date | null;
-  }>(
-    `SELECT id, user_id, status, declared_size, object_key, r2_upload_id, completed_at, object_deleted_at
-     FROM transfers
-     WHERE quota_released_at IS NULL
-       AND status IN ('REVOKED', 'EXPIRED', 'FAILED')
-     ORDER BY created_at ASC
-     LIMIT $1`,
-    [limit]
-  );
-
-  for (const row of unreleasedRes.rows) {
-    try {
-      if (row.r2_upload_id) {
-        await abortR2MultipartUpload(row.object_key, row.r2_upload_id);
-      }
-      if (!row.object_deleted_at) {
-        await deleteR2Object(row.object_key);
-      }
-
-      const released = await withTransaction(async (client) => {
-        await lockQuotaLedgers(client, row.user_id);
-        const tRes = await client.query<{
-          status: string;
-          quota_released_at: Date | null;
-          completed_at: Date | null;
-        }>(
-          `SELECT status, quota_released_at, completed_at
-           FROM transfers
-           WHERE id = $1
-           FOR UPDATE`,
-          [row.id]
-        );
-        const current = tRes.rows[0];
-        if (
-          !current ||
-          !['REVOKED', 'EXPIRED', 'FAILED'].includes(current.status) ||
-          current.quota_released_at !== null
-        ) {
-          return false;
-        }
-        if (current.completed_at !== null) {
-          await releaseUsedLocked(client, row.user_id, Number(row.declared_size));
-        } else {
-          await releaseReservedLocked(client, row.user_id, Number(row.declared_size));
-        }
-        await client.query(
-          `UPDATE transfers
-           SET r2_upload_id = NULL,
-               object_deleted_at = COALESCE(object_deleted_at, now()),
-               quota_released_at = now()
-           WHERE id = $1`,
-          [row.id]
-        );
-        return true;
-      });
-
-      if (released) summary.unreleasedReclaimed += 1;
-    } catch {
-      summary.errors += 1;
-    }
-  }
-
-  // 4. Prune expired rate-limit buckets
   try {
-    const rlRes = await pool.query(`DELETE FROM rate_limits WHERE expires_at <= now()`);
-    summary.rateLimitsDeleted = rlRes.rowCount ?? 0;
+    await reclaim(row);
+    return 'done';
   } catch {
-    summary.errors += 1;
+    return 'incomplete';
   }
+}
 
+export async function runCleanup(options: { limit: number; userId?: string }) {
+  const pool = getPool();
+  const summary = { expiredUploadsAborted: 0, expiredSharesDeleted: 0, unreleasedReclaimed: 0,
+    rateLimitsDeleted: 0, errors: 0 };
+  // Claim expiry before deletion, so a concurrent finalizer cannot publish a removed file.
+  // Reconsider abandoned cancellations immediately, including those well inside the upload TTL.
+  const { rows } = await pool.query<Retirement>(
+    `WITH due AS (
+       SELECT id FROM transfers
+       WHERE quota_released_at IS NULL AND (
+         (status IN ('INITIATED','COMPLETING') AND upload_expires_at <= now()) OR
+         (status = 'COMPLETED' AND expires_at <= now()) OR
+         status IN ('ABORTING','REVOKED','EXPIRED','FAILED')
+       )
+       ORDER BY (user_id = $2) DESC, COALESCE(expires_at, upload_expires_at), id
+       LIMIT $1 FOR UPDATE SKIP LOCKED
+     )
+     UPDATE transfers SET
+       status = CASE WHEN status IN ('INITIATED','COMPLETING','COMPLETED') THEN 'EXPIRED' ELSE status END,
+       code_ciphertext = NULL, code_iv = NULL, code_auth_tag = NULL
+     WHERE id IN (SELECT id FROM due) RETURNING ${fields}`,
+    [Math.min(100, options.limit), options.userId ?? null]
+  );
+
+  // Bound storage concurrency. The status and release marker make overlapping runs safe.
+  async function sweep() {
+    for (let row = rows.pop(); row; row = rows.pop()) {
+      try {
+        if (!await reclaim(row)) continue;
+        if (row.status !== 'EXPIRED') summary.unreleasedReclaimed++;
+        else if (row.completed_at) summary.expiredSharesDeleted++;
+        else summary.expiredUploadsAborted++;
+      } catch {
+        summary.errors++;
+      }
+    }
+  }
+  await Promise.all([sweep(), sweep(), sweep()]);
+  if (!options.userId) {
+    const pruned = await pool.query('DELETE FROM rate_limits WHERE expires_at <= now()');
+    summary.rateLimitsDeleted = pruned.rowCount ?? 0;
+  }
   return summary;
 }

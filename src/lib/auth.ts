@@ -3,7 +3,7 @@ import { nextCookies } from 'better-auth/next-js';
 import { getPool } from './db';
 
 function buildTrustedOrigins(): string[] {
-  const origins = new Set<string>(['http://localhost:3000']);
+  const origins = new Set<string>(process.env.VERCEL ? [] : ['http://localhost:3000']);
   if (process.env.BETTER_AUTH_URL) {
     origins.add(process.env.BETTER_AUTH_URL.replace(/\/$/, ''));
   }
