@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import Link from 'next/link';
 import { IBM_Plex_Mono, IBM_Plex_Sans } from 'next/font/google';
 import './globals.css';
 import { NavBar } from '@/components/NavBar';
@@ -34,9 +35,16 @@ export default function RootLayout({
         <NavBar />
         <main className="flex-1">{children}</main>
         <footer className="border-t border-border-muted py-6 px-4 sm:px-6">
-          <div className="max-w-2xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-ink-secondary font-mono tabular-nums">
+          <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-ink-secondary font-mono tabular-nums">
             <span>BEGGINGFORBYTES (BFB) // MAX 500 MiB // TTL 1H OR 24H</span>
-            <span>SHA-256 VERIFIED // DIRECT R2 MULTIPART</span>
+            <div className="flex items-center gap-4">
+              <Link href="/privacy" className="hover:text-ink-primary underline-offset-2 hover:underline">
+                Privacy
+              </Link>
+              <Link href="/terms" className="hover:text-ink-primary underline-offset-2 hover:underline">
+                Terms
+              </Link>
+            </div>
           </div>
         </footer>
       </body>
