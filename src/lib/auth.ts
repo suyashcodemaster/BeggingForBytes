@@ -45,6 +45,9 @@ function createAuth() {
       expiresIn: 60 * 60 * 24 * 7, // 7 days
       updateAge: 60 * 60 * 24, // refresh daily
     },
+    onAPIError: {
+      errorURL: '/login',
+    },
     plugins: [nextCookies()],
   });
 }
