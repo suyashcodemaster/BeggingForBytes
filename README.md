@@ -6,7 +6,7 @@ Temporary, resumable file sharing up to **500 MiB**. Send files directly to priv
 
 ## What You Can Do
 
-- **Send a file (`/upload`, GitHub sign-in):** upload up to `500 MiB` (`524,288,000` bytes) with live per-part progress, pause/auto-resume across network drops, and safe reload recovery.
+- **Send a file (`/upload`, GitHub or Google sign-in):** upload up to `500 MiB` (`524,288,000` bytes) with live per-part progress, pause/auto-resume across network drops, and safe reload recovery.
 - **Resume safely after reloads:** re-select the original file; BFB checks filename, size, and a head/middle/tail SHA-256 fingerprint, then MD5-verifies every committed part against storage before skipping it. Active `COMPLETING` uploads are included too.
 - **Share cleanly:** receive a 10-character Crockford Base32 code (`XXXXX-XXXXX`), a fragment link (`/s#CODE` so codes stay out of HTTP logs and `Referer` headers), a local SVG QR code, and the expected SHA-256 digest only after server-side integrity verification completes.
 - **Retrieve without an account (`/s`):** paste the code or open the link, inspect metadata and SHA-256 verification commands (`shasum`, `sha256sum`, `Get-FileHash`), and download directly with byte-range resume support until the share expires.
@@ -55,7 +55,7 @@ Test scripts (run against configured real Neon & R2 resources; each script clean
 - **No `nosniff` or `CSP: sandbox` header on downloads:** R2 presigned `GET` URLs cannot inject `X-Content-Type-Options: nosniff` or `Content-Security-Policy: sandbox`. `Content-Disposition: attachment`, `Content-Type: application/octet-stream`, and `Cache-Control: private, no-store` are locked into object metadata at `CreateMultipartUpload`.
 - **Daily scheduled cleanup:** Vercel Hobby cron executes once per day (`0 3 * * *` UTC). Between runs, expired rows are reclaimed opportunistically during `POST /api/uploads/start`, and R2 lifecycle rules backstop cleanup at `1 day` (incomplete multipart) / `2 days` (objects).
 - **Downloads already running at revoke:** revoking marks the share `REVOKED` and wipes its encrypted code in Postgres first (blocking new redemptions immediately), then deletes the R2 object (blocking subsequent `Range` requests with `404`), but an already-open single HTTP `200` TCP stream may finish transferring.
-- **Google OAuth:** wired behind `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` (the Google button appears automatically when both env vars are configured). GitHub OAuth is active in production; recipients never need an account.
+- **GitHub & Google sign-in:** both OAuth providers are active in production (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` conditionally enable Google). Recipients never need an account.
 - **R2 `http/1.1` only:** `*.r2.cloudflarestorage.com` negotiates `http/1.1` via ALPN (not `h2`).
 - **Sender-asserted SHA-256:** verifies end-to-end byte integrity against corruption or truncation, not against a malicious sender intentionally publishing mismatched hashes.
 - **No malware scanning or file-content E2EE.**

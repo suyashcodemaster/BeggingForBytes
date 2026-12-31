@@ -11,7 +11,7 @@ This record matches the exact deployed architecture at `https://beggingforbytes.
 | Neon Postgres | `beggingforbytes` (`aws-ap-southeast-1`, Free plan, pooled `DATABASE_URL`) |
 | Cloudflare R2 | `relay-24h-private` (`APAC`, `Standard`, private; bucket-scoped token Item Read + Item Write only) |
 | Budget Alert | `Relay $1 Budget Alert` (`billing_budget_alert`, `$1` threshold, email alert) |
-| Auth | Better Auth `1.7.32` with GitHub OAuth only (`emailAndPassword: false`, DB-backed HTTP-only cookies) |
+| Auth | Better Auth `1.7.32` with GitHub + Google OAuth (`emailAndPassword: false`, DB-backed HTTP-only cookies) |
 
 ### R2 CORS Policy (`relay-24h-private`)
 ```json
@@ -69,7 +69,8 @@ No `worker/` directory, `WORKER_DOWNLOAD_BASE_URL`, or `DOWNLOAD_TOKEN_SECRET` e
 
 ### Phase 1 — Auth & Schema
 - [x] `db/schema.sql` migrated cleanly against Neon (`9` tables, `global_quota` seed row verified).
-- [x] Real production GitHub OAuth sign-in on `https://beggingforbytes.vercel.app` created `"user"` + `"account"` rows; sign-out deleted the `"session"` row immediately (`sessions: []`).
+- [x] Real production GitHub OAuth sign-in on `https://beggingforbytes.vercel.app` created `"user"` + `"account"` (`providerId: 'github'`) rows; sign-out deleted the `"session"` row immediately (`sessions: []`).
+- [x] Real production Google OAuth sign-in on `https://beggingforbytes.vercel.app` created `"user"` + `"account"` (`providerId: 'google'`) rows and landed on `/upload`; sign-out deleted the `"session"` row immediately (`sessions: []`).
 - [x] Fixed `state_mismatch` redirect from immutable Vercel deployment URLs by hopping `/login` to `NEXT_PUBLIC_APP_URL` before starting OAuth and setting `onAPIError.errorURL: '/login'`.
 
 ### Phase 2 — Control Plane (`node scripts/test-upload-api.mjs`)
@@ -114,5 +115,5 @@ No `worker/` directory, `WORKER_DOWNLOAD_BASE_URL`, or `DOWNLOAD_TOKEN_SECRET` e
 - Real R2 `DeleteObject` transient failure returning `502 REVOKE_INCOMPLETE` (UI retry path verified via Playwright `502` interception).
 - Forced `IfNoneMatch: '*'` collision with a foreign `write-id`.
 - Optional Vercel WAF `404`-filtered rate-limit rule (not configured; Postgres atomic limiter Fix 9 is active).
-- Google OAuth live sign-in (code wired conditionally behind `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`; awaiting Google OAuth Client credentials in `.env.local` and Vercel Production).
+- Same-email account linking between GitHub and Google (both live sign-ins verified cleanly using two distinct verified emails).
 - `pg` future-major notice: `sslmode=require` will adopt libpq semantics in `pg-connection-string` v3 / `pg` v9 (current behavior uses `verify-full`).
