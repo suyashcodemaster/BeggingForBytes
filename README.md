@@ -55,7 +55,7 @@ Test scripts (run against configured real Neon & R2 resources; each script clean
 - **No `nosniff` or `CSP: sandbox` header on downloads:** R2 presigned `GET` URLs cannot inject `X-Content-Type-Options: nosniff` or `Content-Security-Policy: sandbox`. `Content-Disposition: attachment`, `Content-Type: application/octet-stream`, and `Cache-Control: private, no-store` are locked into object metadata at `CreateMultipartUpload`.
 - **Daily scheduled cleanup:** Vercel Hobby cron executes once per day (`0 3 * * *` UTC). Between runs, expired rows are reclaimed opportunistically during `POST /api/uploads/start`, and R2 lifecycle rules backstop cleanup at `1 day` (incomplete multipart) / `2 days` (objects).
 - **Downloads already running at revoke:** revoking marks the share `REVOKED` and wipes its encrypted code in Postgres first (blocking new redemptions immediately), then deletes the R2 object (blocking subsequent `Range` requests with `404`), but an already-open single HTTP `200` TCP stream may finish transferring.
-- **GitHub sign-in only:** Google OAuth is not enabled yet. Recipients never need an account.
+- **Google OAuth:** wired behind `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` (the Google button appears automatically when both env vars are configured). GitHub OAuth is active in production; recipients never need an account.
 - **R2 `http/1.1` only:** `*.r2.cloudflarestorage.com` negotiates `http/1.1` via ALPN (not `h2`).
 - **Sender-asserted SHA-256:** verifies end-to-end byte integrity against corruption or truncation, not against a malicious sender intentionally publishing mismatched hashes.
 - **No malware scanning or file-content E2EE.**

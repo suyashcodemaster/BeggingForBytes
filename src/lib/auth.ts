@@ -26,6 +26,23 @@ const baseURL =
     : 'http://localhost:3000');
 
 function createAuth() {
+  const socialProviders: {
+    github: { clientId: string; clientSecret: string };
+    google?: { clientId: string; clientSecret: string };
+  } = {
+    github: {
+      clientId: process.env.GITHUB_CLIENT_ID || '',
+      clientSecret: process.env.GITHUB_CLIENT_SECRET || '',
+    },
+  };
+
+  if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
+    socialProviders.google = {
+      clientId: process.env.GOOGLE_CLIENT_ID,
+      clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+    };
+  }
+
   return betterAuth({
     appName: 'BeggingForBytes',
     baseURL,
@@ -35,12 +52,7 @@ function createAuth() {
     emailAndPassword: {
       enabled: false,
     },
-    socialProviders: {
-      github: {
-        clientId: process.env.GITHUB_CLIENT_ID || '',
-        clientSecret: process.env.GITHUB_CLIENT_SECRET || '',
-      },
-    },
+    socialProviders,
     session: {
       expiresIn: 60 * 60 * 24 * 7, // 7 days
       updateAge: 60 * 60 * 24, // refresh daily

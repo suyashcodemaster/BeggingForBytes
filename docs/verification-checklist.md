@@ -41,7 +41,9 @@ This record matches the exact deployed architecture at `https://beggingforbytes.
 - `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`
 - `CODE_HMAC_SECRET`, `CODE_ENC_KEY`, `RATE_LIMIT_SECRET`, `CRON_SECRET` (32-byte random hex each)
 
-No `worker/` directory, `WORKER_DOWNLOAD_BASE_URL`, `DOWNLOAD_TOKEN_SECRET`, or Google OAuth credentials exist in this build.
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (optional — enables Google OAuth button automatically when both are set)
+
+No `worker/` directory, `WORKER_DOWNLOAD_BASE_URL`, or `DOWNLOAD_TOKEN_SECRET` exist in this build.
 
 ## 2. Fixes Implemented (1–9)
 
@@ -112,5 +114,5 @@ No `worker/` directory, `WORKER_DOWNLOAD_BASE_URL`, `DOWNLOAD_TOKEN_SECRET`, or 
 - Real R2 `DeleteObject` transient failure returning `502 REVOKE_INCOMPLETE` (UI retry path verified via Playwright `502` interception).
 - Forced `IfNoneMatch: '*'` collision with a foreign `write-id`.
 - Optional Vercel WAF `404`-filtered rate-limit rule (not configured; Postgres atomic limiter Fix 9 is active).
-- Google OAuth sign-in (deferred; GitHub OAuth only).
+- Google OAuth live sign-in (code wired conditionally behind `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`; awaiting Google OAuth Client credentials in `.env.local` and Vercel Production).
 - `pg` future-major notice: `sslmode=require` will adopt libpq semantics in `pg-connection-string` v3 / `pg` v9 (current behavior uses `verify-full`).
