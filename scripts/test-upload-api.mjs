@@ -222,8 +222,8 @@ try {
   assert.equal(fin2.status, 200);
   assert.equal(fin3.status, 200);
   assert.ok(fin1.json.code && /^[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/.test(fin1.json.code));
-  assert.equal(fin1.json.code, fin2.json.code, 'Concurrent /complete must return identical code');
-  assert.equal(fin1.json.code, fin3.json.code, 'Concurrent /complete must return identical code');
+  assert.ok(fin1.json.code === fin2.json.code, 'Concurrent /complete must return identical code');
+  assert.ok(fin1.json.code === fin3.json.code, 'Concurrent /complete must return identical code');
 
   const qAfterComplete = (
     await pool.query('SELECT used_bytes, reserved_bytes, active_uploads FROM user_quotas WHERE user_id = $1', [userA.userId])

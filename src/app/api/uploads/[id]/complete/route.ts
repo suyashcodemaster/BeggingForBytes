@@ -99,11 +99,13 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   const userId = auth.session.user.id;
   const pool = getPool();
   const key = [id, userId];
-  const { rows: [transfer] } = await pool.query<TransferRow>(select, key);
+  const {
+    rows: [transfer],
+  } = await pool.query<TransferRow>(select, key);
   if (!transfer) return apiError(404, 'NOT_FOUND', 'Transfer not found.');
   if (transfer.status === 'COMPLETED') return buildCompletedResponse(transfer);
   const inactive = () => apiError(409, 'UPLOAD_NOT_ACTIVE', 'This upload is no longer active.');
-  if (!['INITIATED','COMPLETING'].includes(transfer.status)) return inactive();
+  if (!['INITIATED', 'COMPLETING'].includes(transfer.status)) return inactive();
   if (transfer.upload_expires_at.getTime() <= Date.now()) {
     return apiError(410, 'UPLOAD_SESSION_EXPIRED', 'This upload session has expired.');
   }
@@ -113,7 +115,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   if (transfer.sha256_hex && transfer.sha256_hex !== sha256Hex) {
     return apiError(422, 'FILE_MISMATCH', 'Please resume with the original file.');
   }
-  const expectedComposite = computeCompositeEtag(parts.map(part => part.md5Hex));
+  const expectedComposite = computeCompositeEtag(parts.map((part) => part.md5Hex));
   const size = Number(transfer.declared_size);
   const { object_key: objectKey, r2_upload_id: uploadId } = transfer;
   if (!uploadId) return apiError(409, 'UPLOAD_NOT_INITIALIZED', 'Resume this upload to initialize storage.');
@@ -124,7 +126,8 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       const listed = await listAllR2Parts(objectKey, uploadId);
       const details = checkParts(parts, listed, size);
       // Never demote another request's COMPLETING state on a stale or invalid retry.
-      if (details) return apiError(422, 'INTEGRITY_CHECK_FAILED', 'Retry the missing or damaged parts.', details);
+      if (details)
+        return apiError(422, 'INTEGRITY_CHECK_FAILED', 'Retry the missing or damaged parts.', details);
     } catch (err) {
       if (!missingUpload(err)) throw err;
       existing = true;
@@ -135,29 +138,44 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     if (transfer.status === 'INITIATED') {
       await pool.query(
         `UPDATE transfers SET status = 'COMPLETING'
-         WHERE id=$1 AND user_id=$2 AND status='INITIATED' AND upload_expires_at > now()`, key
+         WHERE id=$1 AND user_id=$2 AND status='INITIATED' AND upload_expires_at > now()`,
+        key
       );
     }
-    const response = await withTransaction(async client => {
-      const { rows: [current] } = await client.query<TransferRow>(select + ' FOR UPDATE', key);
+    const response = await withTransaction(async (client) => {
+      const {
+        rows: [current],
+      } = await client.query<TransferRow>(select + ' FOR UPDATE', key);
       if (current?.status === 'COMPLETED') return buildCompletedResponse(current);
-      if (current?.status !== 'COMPLETING' || current.upload_expires_at.getTime() <= Date.now()) return inactive();
+      if (current?.status !== 'COMPLETING' || current.upload_expires_at.getTime() <= Date.now())
+        return inactive();
 
       if (!existing) {
         try {
           const etag = await completeR2MultipartUpload({ objectKey, uploadId, parts });
           if (etag === expectedComposite) return;
         } catch (err) {
-          if (!missingUpload(err) && getR2HttpStatus(err) !== 412 &&
-              !isR2ErrorCode(err, ['PreconditionFailed'])) throw err;
+          if (
+            !missingUpload(err) &&
+            getR2HttpStatus(err) !== 412 &&
+            !isR2ErrorCode(err, ['PreconditionFailed'])
+          )
+            throw err;
         }
       }
 
       const head = await headR2Object(objectKey);
-      if (!head.exists || head.writeId !== current.write_id || head.contentLength !== size ||
-          stripQuotes(head.etag) !== expectedComposite) {
-        return apiError(422, 'INTEGRITY_CHECK_FAILED',
-          'The stored file could not be verified. Re-select the original file or cancel this upload.');
+      if (
+        !head.exists ||
+        head.writeId !== current.write_id ||
+        head.contentLength !== size ||
+        stripQuotes(head.etag) !== expectedComposite
+      ) {
+        return apiError(
+          422,
+          'INTEGRITY_CHECK_FAILED',
+          'The stored file could not be verified. Re-select the original file or cancel this upload.'
+        );
       }
     });
     if (response) return response;

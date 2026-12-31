@@ -8,7 +8,7 @@
   --border-muted: #d4d1c7;
   --ink-primary: #141412;
   --ink-secondary: #525049;
-  --accent-action: #c8430c;
+  --accent-action: #bc3d09;
   --accent-action-hover: #a63508;
   --status-ok: #166534;
   --status-ok-bg: #dcfce7;
@@ -19,6 +19,15 @@
 }
 
 @theme inline {
+  --color-background: var(--bg-canvas);
+  --color-foreground: var(--ink-primary);
+  --color-card: var(--bg-surface);
+  --color-muted-foreground: var(--ink-secondary);
+  --color-primary: var(--accent-action);
+  --color-primary-foreground: var(--bg-surface);
+  --color-border: var(--border-muted);
+  --color-input: var(--border-strong);
+  --color-destructive: var(--status-danger);
   --color-canvas: var(--bg-canvas);
   --color-surface: var(--bg-surface);
   --color-subtle: var(--bg-subtle);
@@ -47,7 +56,7 @@ body {
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
@@ -62,6 +71,35 @@ body {
 }
 
 ::selection {
-  background-color: #181816;
-  color: #f6f5f0;
+  background-color: var(--border-strong);
+  color: var(--bg-canvas);
+}
+
+@layer components {
+  .kicker { @apply font-mono uppercase text-xs tracking-wider text-ink-secondary; }
+  .sheet { @apply bg-surface border border-border-muted rounded-[2px] p-4 sm:p-6 space-y-4 min-w-0; }
+  .control { @apply bg-surface border border-border-strong rounded-[2px] min-h-12 min-w-0 w-full px-3 text-base; }
+  .notice { @apply p-3 bg-warn-bg text-warn text-sm border-l-2 border-warn; }
+  .receipt-code { font: 600 clamp(1.25rem, 6.5vw, 2.2rem) var(--font-ibm-plex-mono), monospace; letter-spacing: .07em; }
+}
+button, summary { cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: .62; }
+label:has(input[type=file]:focus-visible) { outline: 2px solid var(--border-strong); outline-offset: 3px; }
+dialog { margin: auto; max-height: 88dvh; overflow: auto; color: var(--ink-primary); }
+dialog::backdrop { background: rgb(20 20 18 / .56); }
+body:has(dialog[open]) { overflow: hidden; }
+main { overflow-wrap: anywhere; }
+main :is(h1,h2) { text-wrap: balance; }
+:where(input, button, a, summary) { scroll-margin-top: 5rem; }
+progress { appearance: none; border: 0; background: var(--bg-subtle); accent-color: var(--accent-action); }
+progress::-webkit-progress-bar { background: var(--bg-subtle); }
+progress::-webkit-progress-value { background: var(--accent-action); }
+progress::-moz-progress-bar { background: var(--accent-action); }
+::placeholder { color: var(--ink-secondary); opacity: 1; }
+@media (max-width: 640px) {
+  button, summary { min-height: 44px; }
+  input, select { font-size: max(16px,1rem); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; animation-duration: 0s !important; }
 }

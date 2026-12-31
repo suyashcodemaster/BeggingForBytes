@@ -7,10 +7,7 @@ import { isValidUuid } from '@/lib/validation';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET(
-  _request: Request,
-  context: { params: Promise<{ id: string }> }
-) {
+export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
   const auth = await requireSession();
   if (auth.response) return auth.response;
   const userId = auth.session.user.id;

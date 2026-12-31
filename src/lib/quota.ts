@@ -60,13 +60,13 @@ export async function reserveQuota(
 ): Promise<{ ok: true } | { ok: false; code: ReserveFailureCode; status: number; message: string }> {
   const size = BigInt(sizeBytes);
 
-
   if (ledger.globalUsed + ledger.globalReserved + size > BigInt(GLOBAL_STORAGE_LIMIT_BYTES)) {
     return {
       ok: false,
       code: 'GLOBAL_QUOTA_EXCEEDED',
       status: 507,
-      message: 'Service storage capacity is temporarily full. Please try again after active transfers expire.',
+      message:
+        'Service storage capacity is temporarily full. Please try again after active transfers expire.',
     };
   }
   if (ledger.userUsed + ledger.userReserved + size > BigInt(USER_STORAGE_LIMIT_BYTES)) {
@@ -74,7 +74,8 @@ export async function reserveQuota(
       ok: false,
       code: 'USER_STORAGE_QUOTA_EXCEEDED',
       status: 507,
-      message: 'Your active storage limit (1.5 GB) would be exceeded. Revoke or wait for existing shares to expire.',
+      message:
+        'Your active storage limit (1.5 GB) would be exceeded. Revoke or wait for existing shares to expire.',
     };
   }
   if (ledger.userActiveUploads + 1 > MAX_CONCURRENT_UPLOADS) {

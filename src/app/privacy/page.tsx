@@ -23,7 +23,7 @@ export default function PrivacyPage() {
           <ul className="list-disc pl-5 space-y-1">
             <li>
               <strong className="text-ink-primary">Sender accounts (GitHub or Google OAuth):</strong> name, email
-              address, optional profile image URL, OAuth provider ID/scopes, and database-backed session metadata (token
+              address, optional profile image URL, OAuth provider IDs, scopes and tokens, and database-backed session metadata (token
               record, expiration, IP address, and user agent when available). No passwords are collected or stored.
             </li>
             <li>
@@ -47,7 +47,7 @@ export default function PrivacyPage() {
             Data is used solely to authenticate senders, enforce storage and rate quotas, verify multipart upload
             integrity, deliver temporary file downloads via presigned URLs, and display a sender&apos;s own transfer
             history. Sharing links place the code after <code className="font-mono">#</code> so browsers do not send it
-            in HTTP request logs or referrer headers. Lookup uses HMAC-SHA256; active sender re-copy uses AES-256-GCM.
+            in HTTP request logs or referrer headers. Lookup uses HMAC-SHA256. Active codes are encrypted with AES-256-GCM. Download verification runs on the recipient’s device.
           </p>
           <p>
             Files are <strong className="text-ink-primary">not</strong> end-to-end encrypted and are not scanned for
@@ -61,14 +61,14 @@ export default function PrivacyPage() {
         <section className="space-y-2 text-sm text-ink-secondary">
           <h2 className="text-base font-semibold text-ink-primary">3. Retention &amp; Deletion</h2>
           <ul className="list-disc pl-5 space-y-1">
-            <li>Completed shares expire after 1 hour or 24 hours, or immediately when revoked by the sender.</li>
+            <li>Codes expire after 1 or 24 hours. Revoking or replacing a code disables it. Earlier download URLs can still work until expiry or storage deletion.</li>
             <li>Encrypted sharing codes are wiped from the database immediately upon revocation or expiry sweep.</li>
             <li>
               Objects are deleted immediately when revoked (with retry if storage fails), opportunistically during new
               upload starts, by a daily cleanup job (<code className="font-mono">03:00 UTC</code>), and by bucket
               lifecycle rules (1 day for incomplete multipart uploads, 2 days for objects).
             </li>
-            <li>Expired rate-limit buckets are pruned during cleanup runs.</li>
+            <li>Expired rate-limit buckets are pruned during cleanup runs. Transfer history and account metadata remain in the database after file deletion.</li>
           </ul>
         </section>
 

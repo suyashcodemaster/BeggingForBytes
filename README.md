@@ -1,62 +1,97 @@
-# BeggingForBytes (BFB)
+# BeggingForBytes
 
-Temporary, resumable file sharing up to **500 MiB**. Send files directly to private object storage in **8 MiB** chunks, verify end-to-end integrity with per-part MD5 ETags and SHA-256, hand off a 10-character sharing code (or `#fragment` link / QR code) that expires in **1 hour** or **24 hours**, and revoke access immediately.
+Send one file up to **500 MiB**. Share a ten-character code, link or QR. Anyone with the code can retrieve the file without signing in for **1 or 24 hours** after verification.
 
-**Live app:** https://beggingforbytes.vercel.app
+[Send a file](https://beggingforbytes.vercel.app/upload) · [Receive a file](https://beggingforbytes.vercel.app/s) · [Transfer history](https://beggingforbytes.vercel.app/dashboard) · [Test coverage](docs/verification-checklist.md)
 
-## What You Can Do
+## Using the app
 
-- **Send a file (`/upload`, GitHub or Google sign-in):** upload up to `500 MiB` (`524,288,000` bytes) with live per-part progress, pause/auto-resume across network drops, and safe reload recovery.
-- **Resume safely after reloads:** re-select the original file; BFB checks filename, size, and a head/middle/tail SHA-256 fingerprint, then MD5-verifies every committed part against storage before skipping it. Active `COMPLETING` uploads are included too.
-- **Share cleanly:** receive a 10-character Crockford Base32 code (`XXXXX-XXXXX`), a fragment link (`/s#CODE` so codes stay out of HTTP logs and `Referer` headers), a local SVG QR code, and the expected SHA-256 digest only after server-side integrity verification completes.
-- **Retrieve without an account (`/s`):** paste the code or open the link, inspect metadata and SHA-256 verification commands (`shasum`, `sha256sum`, `Get-FileHash`), and download directly with byte-range resume support until the share expires.
-- **Manage & revoke (`/dashboard`):** monitor active storage (`1.5 GB`), daily UTC upload budget (`3 GB`), and concurrent uploads (`2`), re-copy active codes/links/QR codes, resume incomplete uploads, or revoke shares immediately. If storage deletion cannot be confirmed, the UI displays **Revoke incomplete** with a **Retry revoke** button rather than showing false success.
+1. **Send.** Sign in with GitHub or the configured Google provider. Pick a file and choose the lifetime of the code. You can pause the upload. Network interruptions pause it automatically.
+2. **Resume.** After a reload, open Send and select the original file again. The app verifies the file and checks each saved part against storage. Only missing or damaged parts need to be sent again.
+3. **Share.** Copy the code or link, save the QR image, or use the system share sheet on supported devices. Treat all three as private.
+4. **Receive.** Paste the code or sharing link, select Retrieve and save the file. Choose the downloaded copy to compare its size and SHA-256 on your device. The checker never uploads that copy.
+5. **Manage.** Search by filename or filter History by status. Redemptions count successful code lookups, including repeated lookups by the same person. They do not confirm a download finished.
 
-## Architecture (Direct R2 Presigned Mode — Fallback 2)
+| Sender action | Effect |
+| --- | --- |
+| Replace code | Disables the old code, link and QR without a second upload. Existing signed download URLs remain valid. Expiry stays the same. |
+| Revoke | Blocks new redemptions first. Confirms deletion before reporting success. An open download may finish. |
+| Retry revoke | Finishes storage cleanup after a failure. Until then, a previously issued download URL may still work. |
+
+## How it works
 
 ```text
-Sender Browser ──(GitHub OAuth, control API)──▶ Next.js App Router (Vercel Hobby, sin1)
-      │                                                   │
-      │  (3x concurrent XHR PUT,                          ▼
-      │   8 MiB parts, signed Content-Length)     Neon Postgres (aws-ap-southeast-1)
-      ▼                                                   ▲
-Cloudflare R2 (private bucket, APAC) ◀──(ListParts / Complete / Head / Delete / Presign GET)
-      ▲
-      │  (direct presigned GET until share expiry, Range 206 supported)
-Recipient Browser ──(POST /api/shares/redeem)──▶ Next.js App Router
+Sender ── control requests ──▶ Next.js on Vercel ◀── code lookup ── Recipient
+  │                              │          │                          ▲
+  │                 accounts, quotas,       └── storage operations     │
+  │                 transfer state                       │             │
+  │                              ▼                       ▼             │
+  │                        Neon Postgres           Private R2 bucket   │
+  └────────────── signed part uploads ──────────────────▶ │ ── GET ─────┘
 ```
 
-- No Cloudflare Worker proxy (`worker/`), download token service, or Vercel Schedules are used.
-- File bytes never traverse Vercel Functions.
-- Cleanup runs through three layers: immediate abort/delete on user action, opportunistic expired-item reclamation inside `POST /api/uploads/start`, a daily Vercel cron (`GET /api/internal/cleanup`, `0 3 * * *` UTC, `CRON_SECRET` Bearer auth), plus R2 bucket lifecycle rules (`1 day` abort incomplete multipart uploads, `2 days` object expiration).
-- Global storage is capped at `8 GB` decimal (`1.5 GB`/user active, `3 GB`/user/UTC day non-refundable on cancel/revoke, `2` concurrent uploads/user) to stay comfortably inside R2's free tier.
+- The browser hashes in a web worker and uploads up to three 8 MiB parts concurrently. File bytes go directly to R2. The Next.js API handles identity, quotas, validation and signing.
+- A new upload reserves bytes once per user and request key. A Web Lock keeps two tabs on the same origin from overwriting each other’s parts. A committed object can be recovered after a crash using its write ID, size and multipart ETag.
+- The server checks part lengths and MD5 ETags. The sender supplies the whole-file SHA-256. A matching digest detects corruption, but cannot guarantee that a file is safe or the sender is trustworthy. There is no malware scan or end-to-end file encryption.
+- Sharing links use `/s#CODE`. The browser sends the code in the redemption POST body. HMAC lookup, encrypted owner copies and per-IP attempt limits protect code access. Presigned URLs are bearer credentials and should never be logged.
+- Direct downloads are attachments with `application/octet-stream` and `private, no-store`. R2 does not add the app’s `nosniff` or a sandbox policy. An already saved copy cannot be recalled.
 
-## Local Setup
+### Limits
 
-Full setup details, R2 CORS/lifecycle policies, environment variables, Day 1 smoke test outputs, and the verification record live in [docs/verification-checklist.md](docs/verification-checklist.md).
+| Resource | Limit |
+| --- | --- |
+| File | 1 byte through 524,288,000 bytes, up to 63 parts |
+| Incomplete upload | 24 hours from reservation |
+| Active transfers | 2 concurrent uploads and 1.5 GB active storage per user |
+| Daily reservations | 3 GB per user, reset at midnight UTC. Canceling or revoking does not refund this budget. |
+| Service storage | 8 GB reserved and completed combined |
+| Retrieval | 10 failures or 30 total attempts per IP per fixed ten-minute window |
 
-```bash
-npm install
-cp .env.example .env.local   # fill Neon DATABASE_URL, GitHub OAuth, R2 keys, and 32-byte hex secrets
-npm run migrate              # applies db/schema.sql idempotently
-npm run dev                  # starts http://localhost:3000
+Storage quotas use decimal GB. Part sizes use binary MiB. Quotas bound stored bytes, but cannot guarantee a zero bill under arbitrary request traffic. Check [R2 Standard usage and operation allowances](https://developers.cloudflare.com/r2/pricing/) before running large tests.
+
+## Local setup
+
+Use Node 24 and npm. Use a dedicated development database and private R2 bucket. Do not put real credentials into `.env.example`.
+
+```sh
+npm ci
+cp .env.example .env.local
+# Fill the values below before migrating.
+npm run migrate
+npm run dev
 ```
 
-Test scripts (run against configured real Neon & R2 resources; each script cleans up its test rows and objects):
+| Environment variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection string, with certificate verification enabled |
+| `BETTER_AUTH_URL`, `NEXT_PUBLIC_APP_URL` | Same app origin, locally `http://localhost:3000` |
+| `BETTER_AUTH_SECRET` | Random server-only session secret |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub OAuth app |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional pair for Google sign-in |
+| `R2_ACCOUNT_ID`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Credentials restricted to the private upload bucket |
+| `CODE_HMAC_SECRET`, `CODE_ENC_KEY`, `RATE_LIMIT_SECRET`, `CRON_SECRET` | Independent 32-byte random hex strings |
 
-- `npm run day1:r2` — R2 signed `Content-Length`, ALPN check, `ListParts` ETags, composite ETag, `IfNoneMatch`, and unequal-part `400 InvalidPart`.
-- `node scripts/test-upload-api.mjs` — control plane, idempotency, concurrency limits, Fixes 1–8.
-- `node scripts/test-upload-browser.mjs` — real Chrome uploader, offline pause/auto-resume, Web Locks, Fix 4, Fix 5 (set `PLAYWRIGHT_CORE_PATH`).
-- `node scripts/test-phase4.mjs` — `/s#CODE` redemption, Range `206`, `REVOKE INCOMPLETE` + retry, Fix 9 rate limit, cron cleanup.
-- `node scripts/verify-prod.mjs` — end-to-end verification against `https://beggingforbytes.vercel.app`.
+Generate each secret independently with `openssl rand -hex 32`. Register the app origin plus `/api/auth/callback/github` and, if enabled, `/api/auth/callback/google` with the corresponding providers.
 
-## Known Limits & Honest Trade-Offs
+Configure [R2 CORS](https://developers.cloudflare.com/r2/buckets/cors/) to allow `PUT` from the app origin, accept `Content-Type` and expose `ETag`. Configure [lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/) to abort incomplete uploads after one day and delete completed objects after two days. Keep public bucket access disabled.
 
-- **No `nosniff` or `CSP: sandbox` header on downloads:** R2 presigned `GET` URLs cannot inject `X-Content-Type-Options: nosniff` or `Content-Security-Policy: sandbox`. `Content-Disposition: attachment`, `Content-Type: application/octet-stream`, and `Cache-Control: private, no-store` are locked into object metadata at `CreateMultipartUpload`.
-- **Daily scheduled cleanup:** Vercel Hobby cron executes once per day (`0 3 * * *` UTC). Between runs, expired rows are reclaimed opportunistically during `POST /api/uploads/start`, and R2 lifecycle rules backstop cleanup at `1 day` (incomplete multipart) / `2 days` (objects).
-- **Downloads already running at revoke:** revoking marks the share `REVOKED` and wipes its encrypted code in Postgres first (blocking new redemptions immediately), then deletes the R2 object (blocking subsequent `Range` requests with `404`), but an already-open single HTTP `200` TCP stream may finish transferring.
-- **GitHub & Google sign-in:** both OAuth providers are active in production (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` conditionally enable Google). Recipients never need an account.
-- **R2 `http/1.1` only:** `*.r2.cloudflarestorage.com` negotiates `http/1.1` via ALPN (not `h2`).
-- **Sender-asserted SHA-256:** verifies end-to-end byte integrity against corruption or truncation, not against a malicious sender intentionally publishing mismatched hashes.
-- **No malware scanning or file-content E2EE.**
-- **Free-tier terms:** Vercel Hobby is for non-commercial personal/evaluation use; hard decimal quotas and a `$1` Cloudflare budget alert guard against unexpected R2 charges.
+## Finding your way around
+
+| Directory | What lives there |
+| --- | --- |
+| `src/app` | Next.js pages, API routes and the design tokens shared with Tailwind |
+| `src/components` | Sender and receiver views, History and themed shadcn/ui controls |
+| `src/hooks`, `src/workers` | Multipart upload state and off-thread file hashing |
+| `src/lib` | Storage, validation, quota accounting, cleanup and sharing logic |
+| `db`, `scripts` | PostgreSQL schema, migrations and test fixtures |
+
+## Verification and deployment
+
+```sh
+npm run build
+npm run check
+```
+
+CI builds the app, type-checks, runs the unit tests and scans tracked files, Git history and browser assets for credential patterns. Integration tests require explicit local configuration, R2 access and Chrome. See the [test guide](docs/verification-checklist.md) before running them.
+
+Deploy the Git repository to Vercel with the production origin, OAuth callbacks, R2 CORS settings and server secrets configured. Apply `db/schema.sql` with `npm run migrate` for a fresh database. `vercel.json` schedules daily cleanup at 03:00 UTC via `GET /api/internal/cleanup` with the cron bearer secret. New uploads also trigger a small cleanup batch. Expiry is enforced on reads independently of the schedule.

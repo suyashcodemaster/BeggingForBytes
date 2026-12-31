@@ -1,11 +1,15 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import Link from 'next/link';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatBytes, formatBytesDecimal, formatTimestamp } from '@/lib/format';
-import { QrCodeModal } from './QrCodeModal';
+import { Dialog } from './Dialog';
+import { Digest } from './Digest';
+import { ShareTools, type Share } from './ShareTools';
 
-interface QuotaSummary {
+interface Quotas {
   usedBytes: number;
   reservedBytes: number;
   activeUploads: number;
@@ -15,464 +19,407 @@ interface QuotaSummary {
   concurrentUploadLimit: number;
 }
 
-interface TransferItem {
+interface Item {
   id: string;
   filename: string;
   sizeBytes: number;
-  totalParts: number;
-  status: string;
   effectiveStatus: string;
-  expiryHours: number;
   sha256Hex: string | null;
   downloadCount: number;
   lastRedeemedAt: string | null;
   createdAt: string;
   uploadExpiresAt: string;
-  completedAt: string | null;
   expiresAt: string | null;
-  revokedAt: string | null;
-  abortedAt: string | null;
-  storageReclaimed: boolean;
   revokeIncomplete: boolean;
   hasActiveCode: boolean;
 }
 
-function statusBadge(item: TransferItem): { label: string; className: string } {
-  if (item.revokeIncomplete) {
-    return { label: 'REVOKE INCOMPLETE', className: 'bg-danger-bg text-danger border border-danger/30' };
-  }
-  switch (item.effectiveStatus) {
-    case 'COMPLETED':
-      return { label: 'ACTIVE', className: 'bg-ok-bg text-ok' };
-    case 'INITIATED':
-      return { label: 'IN PROGRESS', className: 'bg-warn-bg text-warn' };
-    case 'COMPLETING':
-      return { label: 'FINALIZING PENDING', className: 'bg-warn-bg text-warn' };
-    case 'ABORTING':
-      return { label: 'ABORTING', className: 'bg-warn-bg text-warn' };
-    case 'REVOKED':
-      return { label: 'REVOKED', className: 'bg-danger-bg text-danger' };
-    case 'EXPIRED':
-      return { label: 'EXPIRED', className: 'bg-subtle text-ink-secondary' };
-    case 'ABORTED':
-      return { label: 'ABORTED', className: 'bg-subtle text-ink-secondary' };
-    case 'FAILED':
-      return { label: 'FAILED', className: 'bg-danger-bg text-danger' };
-    default:
-      return { label: item.effectiveStatus, className: 'bg-subtle text-ink-secondary' };
-  }
+function Usage({ quotas: q }: { quotas: Quotas }) {
+  const active = q.usedBytes + q.reservedBytes;
+  return (
+    <section
+      aria-label="Quota"
+      className="grid sm:grid-cols-3 bg-surface border border-border-muted divide-y sm:divide-y-0 sm:divide-x divide-border-muted"
+    >
+      {(
+        [
+          ['Active storage', active, q.userStorageLimitBytes],
+          ['Today’s uploads', q.dailyUsedBytes, q.userDailyLimitBytes],
+          ['In progress', q.activeUploads, q.concurrentUploadLimit],
+        ] as const
+      ).map(([name, current, max]) => {
+        const format = name === 'In progress' ? String : formatBytesDecimal;
+        return (
+          <div
+            key={name}
+            className="grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-1.5 py-2.5 px-3 sm:block sm:space-y-2 sm:p-4"
+          >
+            <p className="kicker">{name}</p>
+            <p className="text-xs sm:text-sm font-mono tabular-nums">
+              {format(current)} / {format(max)}
+            </p>
+            <progress aria-label={name} className="col-span-2 w-full h-1.5 block" value={current} max={max} />
+          </div>
+        );
+      })}
+    </section>
+  );
 }
 
-export function TransferHistoryList() {
-  const [quotas, setQuotas] = useState<QuotaSummary | null>(null);
-  const [transfers, setTransfers] = useState<TransferItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [revokingId, setRevokingId] = useState<string | null>(null);
-  const [loadingCodeId, setLoadingCodeId] = useState<string | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [qrState, setQrState] = useState<{ url: string; code: string } | null>(null);
+const labels: Record<string, string> = {
+  INITIATED: 'In progress',
+  COMPLETING: 'Finalizing pending',
+  ABORTING: 'Cancel pending',
+  COMPLETED: 'Active',
+  REVOKED: 'REVOKED',
+  FAILED: 'Failed',
+  EXPIRED: 'Expired',
+  ABORTED: 'Canceled',
+};
 
-  const loadData = useCallback(async () => {
-    setError(null);
-    try {
-      const res = await fetch('/api/transfers');
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(json.message || `Failed to load history (HTTP ${res.status}).`);
+export function TransferHistoryList() {
+  const [items, setItems] = useState<Item[]>([]);
+  const [quotas, setQuotas] = useState<Quotas>();
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState('all');
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [selected, select] = useState<{ item: Item; share?: Share }>();
+  const [replace, setReplace] = useState(false);
+  const [notice, setNotice] = useState('');
+  const version = useRef(0);
+
+  const load = useCallback(
+    async (after?: string) => {
+      const request = ++version.current;
+      setLoading(true);
+      setError('');
+      try {
+        const res = await fetch('/api/transfers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ search, filter, cursor: after }),
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (request !== version.current) return;
+        setItems((prev) => (after ? [...prev, ...data.transfers] : data.transfers));
+        setQuotas(data.quotas);
+        setCursor(data.nextCursor);
+      } catch {
+        if (request === version.current)
+          setError('Could not refresh History. Check your connection or sign in again.');
+      } finally {
+        if (request === version.current) setLoading(false);
       }
-      setQuotas(json.quotas);
-      setTransfers(json.transfers ?? []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load transfers.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [filter, search]
+  );
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    setLoading(true);
+    const timer = setTimeout(() => load(), search ? 300 : 0);
+    return () => {
+      clearTimeout(timer);
+      version.current++;
+    };
+  }, [load, search]);
 
-  async function fetchShareCode(id: string): Promise<{ code: string; sharePath: string } | null> {
-    setLoadingCodeId(id);
-    setError(null);
-    try {
-      const res = await fetch(`/api/transfers/${id}/code`);
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(json.message || 'Could not retrieve sharing code.');
-      }
-      return { code: json.code, sharePath: json.sharePath };
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to retrieve code.');
-      return null;
-    } finally {
-      setLoadingCodeId(null);
-    }
+  useEffect(() => {
+    const end = Math.min(
+      ...items.filter((t) => t.hasActiveCode && t.expiresAt).map((t) => Date.parse(t.expiresAt!))
+    );
+    if (!Number.isFinite(end)) return;
+    const timer = setTimeout(
+      () => {
+        setItems((prev) =>
+          prev.map((t) =>
+            t.hasActiveCode && Date.parse(t.expiresAt!) <= Date.now()
+              ? { ...t, effectiveStatus: 'EXPIRED', hasActiveCode: false }
+              : t
+          )
+        );
+      },
+      Math.max(250, end - Date.now() + 100)
+    );
+    return () => clearTimeout(timer);
+  }, [items]);
+
+  function close() {
+    if (busy) return;
+    select(undefined);
+    setReplace(false);
+    setNotice('');
   }
 
-  async function handleCopyCode(id: string, kind: 'code' | 'link') {
-    const data = await fetchShareCode(id);
-    if (!data) return;
-    const text = kind === 'code' ? data.code : `${window.location.origin}${data.sharePath}`;
+  async function share(item: Item, oldCode?: string) {
+    setBusy(item.id);
+    setNotice('');
+    setError('');
     try {
-      await navigator.clipboard.writeText(text);
-      const key = `${id}:${kind}`;
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);
+      const res = await fetch(`/api/transfers/${item.id}/code`, {
+        method: oldCode ? 'POST' : 'GET',
+        headers: oldCode ? { 'Content-Type': 'application/json' } : undefined,
+        body: oldCode ? JSON.stringify({ currentCode: oldCode }) : undefined,
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      select({ item, share: data });
+      setReplace(false);
+      if (oldCode) setNotice('Code replaced. The old code and sharing link are disabled.');
     } catch {
-      setError(`Code: ${data.code} (clipboard blocked)`);
-    }
-  }
-
-  async function handleShowQr(id: string) {
-    const data = await fetchShareCode(id);
-    if (!data) return;
-    setQrState({ url: `${window.location.origin}${data.sharePath}`, code: data.code });
-  }
-
-  async function handleRevoke(id: string) {
-    setRevokingId(id);
-    setError(null);
-    try {
-      const res = await fetch(`/api/transfers/${id}/revoke`, { method: 'POST' });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (json.error === 'REVOKE_INCOMPLETE') {
-          // Strict non-optimistic state: show "Revoke incomplete" with retry button!
-          setTransfers((prev) =>
-            prev.map((t) =>
-              t.id === id
-                ? {
-                    ...t,
-                    status: 'REVOKED',
-                    effectiveStatus: 'REVOKED',
-                    hasActiveCode: false,
-                    storageReclaimed: false,
-                    revokeIncomplete: true,
-                  }
-                : t
-            )
-          );
-          setError(
-            'Revoke incomplete: access code was revoked, but storage deletion was not confirmed. Click Retry revoke.'
-          );
-          return;
-        }
-        throw new Error(json.message || `Revoke failed (HTTP ${res.status}).`);
-      }
-
-      // Refresh both list and quota ledger strictly after server confirms deletion
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Revoke failed.');
+      select(undefined);
+      setReplace(false);
+      setError('Could not confirm the current code. Reopen Share to check it.');
     } finally {
-      setRevokingId(null);
+      setBusy('');
     }
   }
 
-  const activeStorageBytes = quotas ? quotas.usedBytes + quotas.reservedBytes : 0;
-  const activePct = quotas
-    ? Math.min(100, Math.round((activeStorageBytes / quotas.userStorageLimitBytes) * 100))
-    : 0;
-  const dailyPct = quotas
-    ? Math.min(100, Math.round((quotas.dailyUsedBytes / quotas.userDailyLimitBytes) * 100))
-    : 0;
+  async function revoke(item: Item) {
+    setBusy(item.id);
+    setError('');
+    try {
+      const res = await fetch(`/api/transfers/${item.id}/revoke`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(40000),
+      });
+      const data = await res.json();
+      if (data.error === 'REVOKE_INCOMPLETE') {
+        setItems((prev) =>
+          prev.map((t) =>
+            t.id === item.id
+              ? { ...t, hasActiveCode: false, effectiveStatus: 'REVOKED', revokeIncomplete: true }
+              : t
+          )
+        );
+        return;
+      }
+      if (!res.ok || !data.storageReclaimed) throw new Error();
+      setItems((prev) =>
+        prev.map((t) =>
+          t.id === item.id
+            ? { ...t, hasActiveCode: false, effectiveStatus: 'REVOKED', revokeIncomplete: false }
+            : t
+        )
+      );
+      await load();
+    } catch {
+      setError('Revocation unconfirmed. Refresh History and retry if the file is still available.');
+    } finally {
+      setBusy('');
+      select(undefined);
+    }
+  }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <p className="font-mono text-xs uppercase tracking-[0.12em] text-ink-secondary">
-            BFB // Transfer History
-          </p>
-          <h1 className="text-2xl font-semibold tracking-[-0.02em] mt-0.5">Your transfers &amp; quota</h1>
-        </div>
+    <div className="space-y-5">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-3xl font-semibold tracking-tight">Transfer history</h1>
         <div className="flex gap-2">
-          <button
-            type="button"
-            onClick={loadData}
-            className="min-h-[40px] px-3.5 border border-border-muted hover:border-border-strong bg-surface rounded-[2px] text-sm font-medium cursor-pointer"
-          >
+          <Button variant="outline" onClick={() => load()} disabled={!!busy || loading}>
             Refresh
-          </button>
-          <Link
-            href="/upload"
-            className="min-h-[40px] px-4 inline-flex items-center bg-accent hover:bg-accent-hover text-white rounded-[2px] text-sm font-medium"
-          >
-            Send a file
-          </Link>
+          </Button>
+          <Button asChild>
+            <Link href="/upload">Send a file</Link>
+          </Button>
         </div>
-      </div>
-
+      </header>
       {quotas && (
-        <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div className="bg-surface border border-border-muted rounded-[2px] p-4 space-y-2">
-            <p className="font-mono text-[11px] uppercase tracking-wider text-ink-secondary">
-              Active storage
-            </p>
-            <p className="font-mono text-sm tabular-nums text-ink-primary">
-              {formatBytesDecimal(activeStorageBytes)} / {formatBytesDecimal(quotas.userStorageLimitBytes)}
-            </p>
-            <div className="h-1.5 bg-subtle overflow-hidden">
-              <div className="h-full bg-ink-primary" style={{ width: `${activePct}%` }} />
-            </div>
-          </div>
-
-          <div className="bg-surface border border-border-muted rounded-[2px] p-4 space-y-2">
-            <p className="font-mono text-[11px] uppercase tracking-wider text-ink-secondary">
-              Daily upload budget (UTC)
-            </p>
-            <p className="font-mono text-sm tabular-nums text-ink-primary">
-              {formatBytesDecimal(quotas.dailyUsedBytes)} / {formatBytesDecimal(quotas.userDailyLimitBytes)}
-            </p>
-            <div className="h-1.5 bg-subtle overflow-hidden">
-              <div className="h-full bg-accent" style={{ width: `${dailyPct}%` }} />
-            </div>
-          </div>
-
-          <div className="bg-surface border border-border-muted rounded-[2px] p-4 space-y-2">
-            <p className="font-mono text-[11px] uppercase tracking-wider text-ink-secondary">
-              Concurrent uploads
-            </p>
-            <p className="font-mono text-sm tabular-nums text-ink-primary">
-              {quotas.activeUploads} / {quotas.concurrentUploadLimit}
-            </p>
-            <p className="text-xs text-ink-secondary">Daily budget is not refunded on cancel or revoke.</p>
-          </div>
-        </section>
+        <div className="space-y-2">
+          <Usage quotas={quotas} />
+          <p className="text-sm text-ink-secondary">
+            Daily usage resets at midnight UTC. Canceling or revoking only frees active storage.
+          </p>
+        </div>
       )}
-
-      {error && (
-        <div
-          role="alert"
-          className="p-3.5 bg-danger-bg border border-danger/30 rounded-[2px] text-sm text-danger"
+      <div className="grid min-[380px]:grid-cols-[minmax(0,1fr)_10rem] sm:grid-cols-[1fr_13rem] gap-2">
+        <Input
+          type="search"
+          value={search}
+          aria-label="Search filenames"
+          maxLength={255}
+          placeholder="Search filenames"
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <select
+          className="control"
+          value={filter}
+          aria-label="Filter by status"
+          onChange={(e) => setFilter(e.target.value)}
         >
+          <option value="all">All transfers</option>
+          <option value="active">Active shares</option>
+          <option value="attention">Needs attention</option>
+          <option value="ended">Ended</option>
+        </select>
+      </div>
+      {error && (
+        <p className="notice" role="alert">
           {error}
-        </div>
+        </p>
       )}
-
-      {loading ? (
-        <div className="bg-surface border border-border-muted rounded-[2px] p-6 font-mono text-sm text-ink-secondary">
-          Loading transfers...
-        </div>
-      ) : transfers.length === 0 ? (
-        <div className="bg-surface border border-border-muted rounded-[2px] p-8 text-center space-y-3">
-          <p className="text-ink-primary font-medium">No transfers yet.</p>
-          <p className="text-sm text-ink-secondary">Start a verified multipart upload to generate a sharing code.</p>
-          <Link
-            href="/upload"
-            className="min-h-[44px] px-5 inline-flex items-center bg-accent hover:bg-accent-hover text-white rounded-[2px] text-sm font-medium"
-          >
-            Send your first file
-          </Link>
-        </div>
-      ) : (
-        <>
-          {/* Desktop table */}
-          <div className="hidden md:block bg-surface border border-border-muted rounded-[2px] overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-subtle border-b border-border-muted font-mono text-[11px] uppercase tracking-wider text-ink-secondary">
-                  <th className="py-2.5 px-4">File</th>
-                  <th className="py-2.5 px-3">Size</th>
-                  <th className="py-2.5 px-3">Status</th>
-                  <th className="py-2.5 px-3">Redemptions</th>
-                  <th className="py-2.5 px-3">Expires</th>
-                  <th className="py-2.5 px-4 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border-muted text-sm">
-                {transfers.map((item) => {
-                  const badge = statusBadge(item);
-                  const isRevoking = revokingId === item.id;
-                  const canRevoke = item.effectiveStatus === 'COMPLETED' || item.revokeIncomplete;
-                  const canResume =
-                    (item.status === 'INITIATED' || item.status === 'COMPLETING') &&
-                    item.effectiveStatus !== 'EXPIRED';
-                  return (
-                    <tr key={item.id}>
-                      <td className="py-3 px-4 max-w-[240px]">
-                        <p className="font-medium text-ink-primary truncate" title={item.filename}>
-                          {item.filename}
-                        </p>
-                        <p className="text-[11px] font-mono text-ink-secondary tabular-nums">
-                          {formatTimestamp(item.createdAt)}
-                        </p>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-xs tabular-nums whitespace-nowrap">
-                        {formatBytes(item.sizeBytes)}
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
-                        <span className={`px-2 py-0.5 font-mono text-[11px] rounded-[2px] ${badge.className}`}>
-                          {badge.label}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-xs tabular-nums">{item.downloadCount}</td>
-                      <td className="py-3 px-3 font-mono text-xs tabular-nums text-ink-secondary whitespace-nowrap">
-                        {formatTimestamp(item.expiresAt ?? item.uploadExpiresAt)}
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          {item.hasActiveCode && (
-                            <>
-                              <button
-                                type="button"
-                                disabled={loadingCodeId === item.id}
-                                onClick={() => handleCopyCode(item.id, 'code')}
-                                className="min-h-[32px] px-2.5 border border-border-muted hover:border-border-strong rounded-[2px] text-xs font-medium cursor-pointer"
-                              >
-                                {copiedKey === `${item.id}:code` ? 'Copied' : 'Code'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={loadingCodeId === item.id}
-                                onClick={() => handleCopyCode(item.id, 'link')}
-                                className="min-h-[32px] px-2.5 border border-border-muted hover:border-border-strong rounded-[2px] text-xs font-medium cursor-pointer"
-                              >
-                                {copiedKey === `${item.id}:link` ? 'Copied' : 'Link'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={loadingCodeId === item.id}
-                                onClick={() => handleShowQr(item.id)}
-                                className="min-h-[32px] px-2.5 border border-border-muted hover:border-border-strong rounded-[2px] text-xs font-medium cursor-pointer"
-                              >
-                                QR
-                              </button>
-                            </>
-                          )}
-                          {canResume && (
-                            <Link
-                              href="/upload"
-                              className="min-h-[32px] px-2.5 inline-flex items-center border border-border-strong rounded-[2px] text-xs font-medium"
-                            >
-                              Resume
-                            </Link>
-                          )}
-                          {canRevoke && (
-                            <button
-                              type="button"
-                              disabled={isRevoking}
-                              onClick={() => handleRevoke(item.id)}
-                              className="min-h-[32px] px-2.5 border border-danger/40 text-danger hover:bg-danger-bg disabled:opacity-50 rounded-[2px] text-xs font-medium cursor-pointer"
-                            >
-                              {isRevoking
-                                ? 'Revoking...'
-                                : item.revokeIncomplete
-                                  ? 'Retry revoke'
-                                  : 'Revoke'}
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-
-          {/* Mobile cards */}
-          <ul className="md:hidden space-y-3">
-            {transfers.map((item) => {
-              const badge = statusBadge(item);
-              const isRevoking = revokingId === item.id;
-              const canRevoke = item.effectiveStatus === 'COMPLETED' || item.revokeIncomplete;
-              const canResume =
-                (item.status === 'INITIATED' || item.status === 'COMPLETING') &&
-                item.effectiveStatus !== 'EXPIRED';
-              return (
-                <li
-                  key={item.id}
-                  className="bg-surface border border-border-muted rounded-[2px] p-4 space-y-3"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <p className="font-medium text-sm break-all">{item.filename}</p>
-                    <span className={`px-2 py-0.5 font-mono text-[10px] rounded-[2px] shrink-0 ${badge.className}`}>
-                      {badge.label}
-                    </span>
+      <p className="kicker" role="status">
+        {loading
+          ? 'Loading transfers…'
+          : items.length
+            ? `${items.length} shown${cursor ? ' · more available' : ''}`
+            : error
+              ? 'History unavailable'
+              : search || filter !== 'all'
+                ? 'No matching transfers'
+                : 'No transfers yet'}
+      </p>
+      <ul aria-label="Transfers" aria-busy={loading} className="divide-y divide-border-muted bg-surface">
+        {items.map((item) => {
+          const pending = ['INITIATED', 'COMPLETING', 'ABORTING'].includes(item.effectiveStatus);
+          const canRevoke = item.hasActiveCode || item.revokeIncomplete;
+          const badge = item.revokeIncomplete ? 'REVOKE INCOMPLETE' : labels[item.effectiveStatus];
+          const color = item.revokeIncomplete
+            ? 'text-danger bg-danger-bg'
+            : item.hasActiveCode
+              ? 'text-ok bg-ok-bg'
+              : pending
+                ? 'text-warn bg-warn-bg'
+                : 'text-ink-secondary bg-subtle';
+          return (
+            <li
+              key={item.id}
+              className="border-x border-border-muted first:border-t last:border-b p-4 space-y-2"
+            >
+              <div className="flex flex-col sm:flex-row gap-3 sm:items-center sm:justify-between">
+                <div className="min-w-0 space-y-1.5">
+                  <div className="flex flex-wrap gap-2 items-center">
+                    <h2 className="font-semibold break-all">{item.filename}</h2>
+                    <span className={`font-mono uppercase text-xs px-2 py-1 ${color}`}>{badge}</span>
                   </div>
-                  <dl className="grid grid-cols-2 gap-2 text-xs font-mono tabular-nums text-ink-secondary">
-                    <div>
-                      <dt className="uppercase">Size</dt>
-                      <dd className="text-ink-primary">{formatBytes(item.sizeBytes)}</dd>
-                    </div>
-                    <div>
-                      <dt className="uppercase">Redemptions</dt>
-                      <dd className="text-ink-primary">{item.downloadCount}</dd>
-                    </div>
-                    <div>
-                      <dt className="uppercase">Created</dt>
-                      <dd className="text-ink-primary">{formatTimestamp(item.createdAt)}</dd>
-                    </div>
-                    <div>
-                      <dt className="uppercase">Expires</dt>
-                      <dd className="text-ink-primary">{formatTimestamp(item.expiresAt ?? item.uploadExpiresAt)}</dd>
-                    </div>
-                  </dl>
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    {item.hasActiveCode && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={loadingCodeId === item.id}
-                          onClick={() => handleCopyCode(item.id, 'code')}
-                          className="min-h-[40px] px-3 border border-border-muted rounded-[2px] text-xs font-medium cursor-pointer"
-                        >
-                          {copiedKey === `${item.id}:code` ? 'Copied' : 'Copy code'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={loadingCodeId === item.id}
-                          onClick={() => handleCopyCode(item.id, 'link')}
-                          className="min-h-[40px] px-3 border border-border-muted rounded-[2px] text-xs font-medium cursor-pointer"
-                        >
-                          {copiedKey === `${item.id}:link` ? 'Copied' : 'Copy link'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={loadingCodeId === item.id}
-                          onClick={() => handleShowQr(item.id)}
-                          className="min-h-[40px] px-3 border border-border-muted rounded-[2px] text-xs font-medium cursor-pointer"
-                        >
-                          QR
-                        </button>
-                      </>
-                    )}
-                    {canResume && (
-                      <Link
-                        href="/upload"
-                        className="min-h-[40px] px-3 inline-flex items-center border border-border-strong rounded-[2px] text-xs font-medium"
-                      >
-                        Resume
+                  <p className="text-sm text-ink-secondary">
+                    {formatBytes(item.sizeBytes)} ·{' '}
+                    {item.hasActiveCode || pending
+                      ? 'Expires ' + formatTimestamp(item.expiresAt ?? item.uploadExpiresAt)
+                      : 'Created ' + formatTimestamp(item.createdAt)}
+                  </p>
+                  {item.expiresAt && (
+                    <p className="text-sm text-ink-secondary">
+                      {item.downloadCount} {item.downloadCount === 1 ? 'redemption' : 'redemptions'}
+                      {item.lastRedeemedAt && ' · Last redeemed ' + formatTimestamp(item.lastRedeemedAt)}
+                    </p>
+                  )}
+                </div>
+                <div className="flex gap-2 flex-wrap shrink-0">
+                  {item.hasActiveCode && (
+                    <Button variant="secondary" disabled={!!busy || loading} onClick={() => share(item)}>
+                      Share
+                    </Button>
+                  )}
+                  {pending && (
+                    <Button asChild variant="outline">
+                      <Link href="/upload">
+                        {item.effectiveStatus === 'ABORTING' ? 'Retry cancel' : 'Resume'}
                       </Link>
-                    )}
-                    {canRevoke && (
-                      <button
-                        type="button"
-                        disabled={isRevoking}
-                        onClick={() => handleRevoke(item.id)}
-                        className="min-h-[40px] px-3 border border-danger/40 text-danger hover:bg-danger-bg disabled:opacity-50 rounded-[2px] text-xs font-medium cursor-pointer"
-                      >
-                        {isRevoking
-                          ? 'Revoking...'
-                          : item.revokeIncomplete
-                            ? 'Retry revoke'
-                            : 'Revoke'}
-                      </button>
-                    )}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        </>
+                    </Button>
+                  )}
+                  {canRevoke && (
+                    <Button
+                      variant="destructive"
+                      disabled={!!busy || loading}
+                      onClick={() => (item.revokeIncomplete ? revoke(item) : select({ item }))}
+                    >
+                      {busy === item.id && item.revokeIncomplete
+                        ? 'Revoking…'
+                        : item.revokeIncomplete
+                          ? 'Retry revoke'
+                          : 'Revoke'}
+                    </Button>
+                  )}
+                </div>
+              </div>
+              {item.revokeIncomplete && (
+                <p role="alert" className="text-sm text-danger">
+                  The code is disabled. Earlier download URLs may still work. Retry to confirm deletion.
+                </p>
+              )}
+              {item.sha256Hex && item.expiresAt && (
+                <details>
+                  <summary className="text-sm leading-9 text-ink-secondary">File details</summary>
+                  <p className="text-sm">
+                    Created {formatTimestamp(item.createdAt)} · {item.sizeBytes.toLocaleString()} bytes
+                  </p>
+                  <Digest value={item.sha256Hex} />
+                </details>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {cursor && (
+        <Button
+          variant="outline"
+          className="w-full"
+          disabled={loading || !!busy}
+          onClick={() => load(cursor)}
+        >
+          Load more
+        </Button>
       )}
 
-      {qrState && (
-        <QrCodeModal url={qrState.url} code={qrState.code} onClose={() => setQrState(null)} />
+      {selected && (
+        <Dialog title={selected.share ? 'Share this file' : 'Revoke this share?'} onClose={close}>
+          <p className="font-medium break-all">{selected.item.filename}</p>
+          {selected.share ? (
+            <>
+              <ShareTools key={selected.share.code} share={selected.share} />
+              {notice && (
+                <p role="status" className="text-sm text-ok">
+                  {notice}
+                </p>
+              )}
+              {!replace ? (
+                <Button variant="outline" disabled={!!busy} onClick={() => setReplace(true)}>
+                  Replace code
+                </Button>
+              ) : (
+                <div className="space-y-3">
+                  <p className="notice">
+                    This disables the old code, link and QR. Previously issued download URLs still work until
+                    expiry or revocation.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      variant="secondary"
+                      disabled={!!busy}
+                      onClick={() => share(selected.item, selected.share!.code)}
+                    >
+                      {busy ? 'Replacing…' : 'Confirm replacement'}
+                    </Button>
+                    <Button variant="outline" disabled={!!busy} onClick={() => setReplace(false)}>
+                      Keep code
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <p>
+                This disables the code and deletes the stored file. Downloads already in progress may finish.
+                You cannot undo this.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" disabled={!!busy} onClick={close}>
+                  Keep sharing
+                </Button>
+                <Button variant="destructive" disabled={!!busy} onClick={() => revoke(selected.item)}>
+                  {busy ? 'Revoking…' : 'Confirm revoke'}
+                </Button>
+              </div>
+            </>
+          )}
+        </Dialog>
       )}
     </div>
   );

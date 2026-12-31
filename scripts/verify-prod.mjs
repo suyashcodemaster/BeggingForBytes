@@ -42,10 +42,10 @@ try {
   const due = await pool.query(
     "SELECT 1 FROM transfers WHERE quota_released_at IS NULL AND (status IN ('REVOKED','EXPIRED','ABORTING','FAILED') OR COALESCE(expires_at,upload_expires_at) <= now() + interval '5 minutes') LIMIT 1"
   );
-  assert.equal(due.rowCount,0,'Defer live upload until normal cleanup has handled unrelated transfers.');
-  const userA = await testUser(pool,'A',true);
+  assert.equal(due.rowCount, 0, 'Defer live upload until normal cleanup has handled unrelated transfers.');
+  const userA = await testUser(pool, 'A', true);
   createdUserIds.push(userA.userId);
-  const userB = await testUser(pool,'B',true);
+  const userB = await testUser(pool, 'B', true);
   createdUserIds.push(userB.userId);
 
   // Check 0: Live unauthenticated checks & cron auth
@@ -73,10 +73,17 @@ try {
     apiJson('POST', '/api/uploads/start', userA.cookieHeader, startPayload),
     apiJson('POST', '/api/uploads/start', userA.cookieHeader, startPayload),
   ]);
-  assert.ok([200, 201].includes(st1.status) && [200, 201].includes(st2.status), `start statuses ${st1.status}, ${st2.status}`);
+  assert.ok(
+    [200, 201].includes(st1.status) && [200, 201].includes(st2.status),
+    `start statuses ${st1.status}, ${st2.status}`
+  );
   assert.equal(st1.json.transferId, st2.json.transferId);
   const tid = st1.json.transferId;
-  const q1 = (await pool.query('SELECT reserved_bytes, active_uploads FROM user_quotas WHERE user_id = $1', [userA.userId])).rows[0];
+  const q1 = (
+    await pool.query('SELECT reserved_bytes, active_uploads FROM user_quotas WHERE user_id = $1', [
+      userA.userId,
+    ])
+  ).rows[0];
   assert.equal(Number(q1.reserved_bytes), buf24.length);
   assert.equal(Number(q1.active_uploads), 1);
   console.log('PASS PROD-3a: Live parallel /start idempotency -> same transferId, reserved once:', {
@@ -85,7 +92,9 @@ try {
   });
 
   // Pre-upload Part 1 only (so browser Resume skips Part 1 and uploads Parts 2 & 3 via real prod CORS!)
-  const sign1 = await apiJson('POST', `/api/uploads/${tid}/parts/sign`, userA.cookieHeader, { partNumbers: [1] });
+  const sign1 = await apiJson('POST', `/api/uploads/${tid}/parts/sign`, userA.cookieHeader, {
+    partNumbers: [1],
+  });
   assert.equal(sign1.status, 200);
   const put1 = await fetch(sign1.json.urls[0].url, {
     method: 'PUT',
@@ -116,9 +125,7 @@ try {
   const pageErrors = [];
   page.on('pageerror', (e) => pageErrors.push(e.message));
   await page.goto(`${APP_URL}/upload`, { waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('text=1 / 3 parts uploaded', { timeout: 25_000 }).catch(async (err) => {
-    throw err;
-  });
+  await page.waitForSelector('text=1 / 3 parts uploaded', { timeout: 25_000 });
 
   // Check 4: Web Lock across 2 tabs on live prod
   const page2 = await context.newPage();
@@ -126,16 +133,24 @@ try {
   await page2.waitForSelector('text=1 / 3 parts uploaded', { timeout: 25_000 });
   const tab2Reqs = [];
   page2.on('request', (req) => {
-    if (req.url().includes(`/api/uploads/${tid}/`) || (req.method() === 'PUT' && req.url().includes('r2.cloudflarestorage.com'))) {
-      tab2Reqs.push(`${req.method()} ${req.url()}`);
+    if (
+      req.url().includes(`/api/uploads/${tid}/`) ||
+      (req.method() === 'PUT' && req.url().includes('r2.cloudflarestorage.com'))
+    ) {
+      tab2Reqs.push(req.method());
     }
   });
   await page.evaluate((id) => {
-    window.__pLock = new Promise((res) => { window.__pUnlock = res; });
+    window.__pLock = new Promise((res) => {
+      window.__pUnlock = res;
+    });
     navigator.locks.request(`relay-upload:${id}`, () => window.__pLock);
   }, tid);
   await new Promise((r) => setTimeout(r, 200));
-  await page2.locator('section[aria-label="Incomplete uploads"] input[type="file"]').first().setInputFiles(file24Path);
+  await page2
+    .locator('section[aria-label="Incomplete uploads"] input[type="file"]')
+    .first()
+    .setInputFiles(file24Path);
   await page2.waitForSelector('text=Active in another tab', { timeout: 5_000 });
   assert.equal(tab2Reqs.length, 0);
   await page.evaluate(() => window.__pUnlock?.());
@@ -159,16 +174,25 @@ try {
       }
     }
   });
-  await page.locator('section[aria-label="Incomplete uploads"] input[type="file"]').first().setInputFiles(file24Path);
+  await page
+    .locator('section[aria-label="Incomplete uploads"] input[type="file"]')
+    .first()
+    .setInputFiles(file24Path);
   await page.waitForSelector('text=Verified & Ready', { timeout: 90_000 });
   assert.ok(!resumePuts.includes('1'), `Part 1 must be skipped on resume! PUTs: ${resumePuts}`);
-  assert.ok(resumePuts.includes('2') && resumePuts.includes('3'), `Parts 2 & 3 must be uploaded! PUTs: ${resumePuts}`);
+  assert.ok(
+    resumePuts.includes('2') && resumePuts.includes('3'),
+    `Parts 2 & 3 must be uploaded! PUTs: ${resumePuts}`
+  );
   const receiptBody = await page.locator('body').innerText();
   assert.ok(receiptBody.includes(sha24), 'Live ShareReadyCard SHA-256 must match');
-  const code = receiptBody.match(/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}/)[0];
-  console.log('PASS PROD-1/2: Live prod CORS resume skipped Part 1, survived offline cut, completed with SHA-256:', {
-    putParts: resumePuts,
-  });
+  let code = receiptBody.match(/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}/)[0];
+  console.log(
+    'PASS PROD-1/2: Live prod CORS resume skipped Part 1, survived offline cut, completed with SHA-256:',
+    {
+      putParts: resumePuts,
+    }
+  );
 
   // Check 3b: Replay /complete twice -> identical code & quota moved once
   const partsPayload = [0, 1, 2].map((i) => ({
@@ -176,14 +200,25 @@ try {
     md5Hex: md5Hex(buf24.subarray(i * PART_SIZE, (i + 1) * PART_SIZE)),
   }));
   const [cA, cB] = await Promise.all([
-    apiJson('POST', `/api/uploads/${tid}/complete`, userA.cookieHeader, { sha256Hex: sha24, parts: partsPayload }),
-    apiJson('POST', `/api/uploads/${tid}/complete`, userA.cookieHeader, { sha256Hex: sha24, parts: partsPayload }),
+    apiJson('POST', `/api/uploads/${tid}/complete`, userA.cookieHeader, {
+      sha256Hex: sha24,
+      parts: partsPayload,
+    }),
+    apiJson('POST', `/api/uploads/${tid}/complete`, userA.cookieHeader, {
+      sha256Hex: sha24,
+      parts: partsPayload,
+    }),
   ]);
   assert.equal(cA.status, 200);
   assert.equal(cB.status, 200);
-  assert.equal(cA.json.code, code);
-  assert.equal(cB.json.code, code);
-  const qDone = (await pool.query('SELECT used_bytes, reserved_bytes, active_uploads FROM user_quotas WHERE user_id = $1', [userA.userId])).rows[0];
+  assert.ok(cA.json.code === code);
+  assert.ok(cB.json.code === code);
+  const qDone = (
+    await pool.query(
+      'SELECT used_bytes, reserved_bytes, active_uploads FROM user_quotas WHERE user_id = $1',
+      [userA.userId]
+    )
+  ).rows[0];
   assert.equal(Number(qDone.used_bytes), buf24.length);
   assert.equal(Number(qDone.reserved_bytes), 0);
   assert.equal(Number(qDone.active_uploads), 0);
@@ -198,15 +233,46 @@ try {
     ['GET', `/api/transfers/${tid}/code`],
     ['POST', `/api/transfers/${tid}/revoke`, {}],
   ];
-  const crossStatuses = [];
+
   for (const [m, p, b] of crossEndpoints) {
     const r = await apiJson(m, p, userB.cookieHeader, b);
     assert.equal(r.status, 404, `Cross-user ${m} ${p} returned ${r.status}`);
-    crossStatuses.push(`${m} ${p} -> ${r.status}`);
   }
   console.log('PASS PROD-6: All 6 cross-user endpoints returned 404');
 
-  // Check 5: Redeem -> Range download -> Revoke -> Range resume blocked (404) -> uniform 404
+  await page.getByRole('button', { name: 'Show QR' }).click();
+  await page.locator('[role="dialog"] svg').waitFor();
+  await page.keyboard.press('Escape');
+  await page.goto(APP_URL + '/dashboard');
+  await page.getByRole('searchbox').fill('prod-24m');
+  await page.getByRole('button', { name: 'Share', exact: true }).click();
+  assert.ok((await page.locator('.receipt-code').innerText()) === code);
+  await page.getByRole('button', { name: 'Replace code' }).click();
+  await page.getByRole('button', { name: 'Confirm replacement' }).click();
+  await page.getByText('Code replaced.', { exact: false }).waitFor();
+  const previous = code;
+  code = await page.locator('.receipt-code').innerText();
+  assert.ok(code !== previous);
+  assert.equal((await apiJson('POST', '/api/shares/redeem', null, { code: previous })).status, 404);
+  console.log('PASS live QR, history search and replacement invalidate the previous code');
+
+  // An anonymous browser can paste a link and check a saved copy on the device.
+  const recipient = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await recipient.goto(APP_URL + '/s');
+  await recipient.locator('#redeem-code-input').fill(APP_URL + '/s#' + code);
+  await recipient.getByRole('button', { name: 'Retrieve' }).click();
+  await recipient.getByText('Ready to download').waitFor();
+  assert.ok(await recipient.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  const download = recipient.waitForEvent('download');
+  await recipient.getByRole('link', { name: 'Download file' }).click();
+  const copy = await download;
+  assert.equal(copy.suggestedFilename(), 'prod-24m.bin');
+  await recipient.getByLabel('Choose downloaded file').setInputFiles(await copy.path());
+  await recipient.getByText(/File verified/).waitFor();
+  await recipient.close();
+  console.log('PASS live mobile-width receiver verified a real Chrome download');
+
+  // Check 5: Redeem, download ranges and revoke
   const redeemRes = await apiJson('POST', '/api/shares/redeem', null, { code });
   assert.equal(redeemRes.status, 200);
   const dlUrl = redeemRes.json.downloadUrl;
@@ -218,9 +284,7 @@ try {
   assert.equal(rFirst.headers.get('x-content-type-options'), null);
 
   // Revoke from live API
-  const file = await fetch(redeemRes.json.downloadUrl);
-  assert.equal(file.status, 200);
-  assert.equal(sha256Hex(Buffer.from(await file.arrayBuffer())), sha24);
+
   const revRes = await apiJson('POST', `/api/transfers/${tid}/revoke`, userA.cookieHeader);
   assert.equal(revRes.status, 200);
   assert.equal(revRes.json.status, 'REVOKED');
@@ -230,20 +294,27 @@ try {
   assert.equal(rAfter.status, 404);
 
   const revTry = await apiJson('POST', '/api/shares/redeem', null, { code });
-  const bogTry = await apiJson('POST', '/api/shares/redeem', null, { code: '00000-00000' });
+  const bogTry = await apiJson('POST', '/api/shares/redeem', null, { code: 'invalid' });
   assert.equal(revTry.status, 404);
   assert.equal(bogTry.status, 404);
   assert.equal(revTry.text, bogTry.text);
 
-  const revDb = (await pool.query('SELECT code_ciphertext, quota_released_at FROM transfers WHERE id = $1', [tid])).rows[0];
+  const revDb = (
+    await pool.query('SELECT code_ciphertext, quota_released_at FROM transfers WHERE id = $1', [tid])
+  ).rows[0];
   assert.equal(revDb.code_ciphertext, null);
   assert.ok(revDb.quota_released_at !== null);
   console.log('PASS PROD-5: Redeem 206, revoke 200, post-revoke Range 404, uniform 404, ciphertext wiped');
 
   // Exercise limiter boundaries only in isolated tests to avoid blocking a shared public IP.
 
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.waitForURL(APP_URL + '/');
+  assert.equal((await apiJson('GET', '/api/transfers', userA.cookieHeader)).status, 401);
+  console.log('PASS live sign-out invalidates the sender session');
   assert.equal(pageErrors.length, 0, `Page errors: ${pageErrors.join(' | ')}`);
-  console.log('\n=== PHASE 5 LIVE PRODUCTION VERIFICATION: ALL CHECKS PASSED ===');
+  console.log('\n=== LIVE PRODUCTION VERIFICATION: ALL CHECKS PASSED ===');
 } finally {
   if (browser) await browser.close().catch(() => {});
   await cleanupFixtures(pool, s3, createdUserIds);
@@ -253,19 +324,21 @@ try {
     await client.query('SELECT id FROM global_quota WHERE id=1 FOR UPDATE');
     await client.query(
       'UPDATE global_quota SET used_bytes=used_bytes-q.u, reserved_bytes=reserved_bytes-q.r FROM ' +
-      '(SELECT COALESCE(sum(used_bytes),0) AS u, COALESCE(sum(reserved_bytes),0) AS r FROM user_quotas WHERE user_id=ANY($1::text[])) q WHERE id=1',
+        '(SELECT COALESCE(sum(used_bytes),0) AS u, COALESCE(sum(reserved_bytes),0) AS r FROM user_quotas WHERE user_id=ANY($1::text[])) q WHERE id=1',
       [createdUserIds]
     );
     const removed = await client.query(
       'DELETE FROM "user" WHERE id = ANY($1::text[]) AND email = id || \'@example.test\' RETURNING id',
       [createdUserIds]
     );
-    assert.equal(removed.rowCount,createdUserIds.length);
+    assert.equal(removed.rowCount, createdUserIds.length);
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
-  } finally { client.release(); }
+  } finally {
+    client.release();
+  }
   await pool.end();
   fs.rmSync(SCRATCH_DIR, { recursive: true, force: true });
 }

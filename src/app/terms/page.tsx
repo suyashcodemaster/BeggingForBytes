@@ -42,10 +42,8 @@ export default function TermsPage() {
         <section className="space-y-2 text-sm text-ink-secondary">
           <h2 className="text-base font-semibold text-ink-primary">3. Integrity &amp; Revocation Boundaries</h2>
           <p>
-            SHA-256 digests help recipients verify that downloaded bytes match what the sender uploaded; they do not
-            verify the safety or origin of a file&apos;s contents. Files are not scanned for viruses. Revoking a share
-            blocks new code redemptions immediately and deletes the stored object (stopping subsequent byte-range
-            requests), though a single HTTP download stream already in progress at the moment of revocation may finish.
+            SHA-256 digests help recipients verify that downloaded bytes match what the sender uploaded. They do not
+            verify the safety or origin of a file&apos;s contents. Files are not scanned for viruses. Replacing a code leaves existing download URLs valid. Revoking blocks new redemptions. Already issued download URLs can work until deletion is confirmed or the share expires. Downloads already in progress may finish.
           </p>
         </section>
 

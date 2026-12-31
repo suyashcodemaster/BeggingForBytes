@@ -29,8 +29,13 @@ export async function requireSession(): Promise<
   { session: AuthSession; response?: never } | { session?: never; response: NextResponse }
 > {
   const h = await headers();
-  if (h.get('sec-fetch-site') === 'cross-site' || (h.has('origin') &&
-      ![process.env.BETTER_AUTH_URL, process.env.NEXT_PUBLIC_APP_URL].some(url => url && new URL(url).origin === h.get('origin')))) {
+  if (
+    h.get('sec-fetch-site') === 'cross-site' ||
+    (h.has('origin') &&
+      ![process.env.BETTER_AUTH_URL, process.env.NEXT_PUBLIC_APP_URL].some(
+        (url) => url && new URL(url).origin === h.get('origin')
+      ))
+  ) {
     return { response: apiError(403, 'INVALID_ORIGIN', 'Open this app directly to manage transfers.') };
   }
   const session = await getAuth().api.getSession({

@@ -11,10 +11,15 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
   if (result === 'missing') return apiError(404, 'NOT_FOUND', 'Transfer not found.');
   if (result === 'conflict') return apiError(409, 'CANNOT_REVOKE', 'Only completed shares can be revoked.');
   if (result === 'incomplete') {
-    return apiError(502, 'REVOKE_INCOMPLETE',
+    return apiError(
+      502,
+      'REVOKE_INCOMPLETE',
       'The code is disabled. Existing downloads may still work. Retry to confirm deletion.',
-      { transferId: id, status: 'REVOKED', storageReclaimed: false, revokeIncomplete: true });
+      { transferId: id, status: 'REVOKED', storageReclaimed: false, revokeIncomplete: true }
+    );
   }
-  return NextResponse.json({ transferId: id, status: 'REVOKED', storageReclaimed: true, revokeIncomplete: false },
-    { headers: { 'Cache-Control': 'private, no-store' } });
+  return NextResponse.json(
+    { transferId: id, status: 'REVOKED', storageReclaimed: true, revokeIncomplete: false },
+    { headers: { 'Cache-Control': 'private, no-store' } }
+  );
 }

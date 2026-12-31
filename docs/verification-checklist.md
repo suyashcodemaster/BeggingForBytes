@@ -1,119 +1,50 @@
-# BeggingForBytes (BFB) — Ops & Verification Checklist
+# Verifying BeggingForBytes
 
-This record matches the exact deployed architecture at `https://beggingforbytes.vercel.app` (Direct R2 Presigned Mode / Fallback 2).
+Use the [setup instructions](../README.md#local-setup) first. Never paste a share code, signed URL, cookie or environment file into a test report.
 
-## 1. Deployed Infrastructure
+## Commands
 
-| Layer | Resource / Setting |
-| :--- | :--- |
-| GitHub | `suyashcodemaster/BeggingForBytes` (public) |
-| Vercel | `beggingforbytes` (Hobby, function region `sin1`, daily cron `0 3 * * *` UTC → `GET /api/internal/cleanup`) |
-| Neon Postgres | `beggingforbytes` (`aws-ap-southeast-1`, Free plan, pooled `DATABASE_URL`) |
-| Cloudflare R2 | `relay-24h-private` (`APAC`, `Standard`, private; bucket-scoped token Item Read + Item Write only) |
-| Budget Alert | `Relay $1 Budget Alert` (`billing_budget_alert`, `$1` threshold, email alert) |
-| Auth | Better Auth `1.7.32` with GitHub + Google OAuth (`emailAndPassword: false`, DB-backed HTTP-only cookies) |
+| Command | Scope |
+| --- | --- |
+| `npm ci`, `npm run build`, `npm run check` | Production build, TypeScript, unit tests, credential scan of Git files, history and client assets. CI uses no service credentials. |
+| `npm run test:r2` | Write and remove disposable objects. Check signed length, part sizes, CORS, MD5, the composite ETag and Range downloads. |
+| `npm run test:integration` | Run API, upload browser and sharing suites against the local production build. |
+| `npm run test:large` | Run the upload browser suite with an additional random 500 MiB file, real reload, two tabs, full download and concurrent revocation. Allow at least 1 GiB of local disk space and network traffic. |
+| `npm run verify:prod` | **Maintainers only.** Exercises the public production alias with temporary test accounts, a 24 MiB upload, downloads and revocation. Use only with matching production credentials and permission to write test data. |
 
-### R2 CORS Policy (`relay-24h-private`)
-```json
-{
-  "rules": [
-    {
-      "id": "BFBUploadCORS",
-      "allowed": {
-        "origins": ["http://localhost:3000", "https://beggingforbytes.vercel.app"],
-        "methods": ["PUT"],
-        "headers": ["content-type"]
-      },
-      "exposeHeaders": ["ETag"],
-      "maxAgeSeconds": 3600
-    }
-  ]
-}
-```
+Integration tests require Node 24, installed Chrome, an available PostgreSQL server with schema creation privileges and a private development bucket with the CORS settings from the README. Leave localhost ports 3000, 3210 and 3220 free. Rebuild after changing the app. The test runner starts Next.js itself.
 
-### R2 Lifecycle Rules (`relay-24h-private`)
-- `abort-incomplete-multipart-1d`: abort incomplete multipart uploads after `86400` seconds (1 day).
-- `expire-objects-2d`: delete objects after `172800` seconds (2 days).
+Each local suite creates a random schema, checks its search path, installs the schema from `db/schema.sql` and provisions temporary sessions. Teardown targets the test users’ storage keys and the suite’s own schema. The live test uses the configured application database directly, checks for unrelated cleanup work first and removes its own test users. Rate-limit records expire normally. Never run the local failure injector against production.
 
-### Environment Variables (`.env.example`)
-- `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `NEXT_PUBLIC_APP_URL`
-- `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` (separate local and production GitHub OAuth Apps)
-- `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`
-- `CODE_HMAC_SECRET`, `CODE_ENC_KEY`, `RATE_LIMIT_SECRET`, `CRON_SECRET` (32-byte random hex each)
+## Seven acceptance checks
 
-- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (optional — enables Google OAuth button automatically when both are set)
+| Check | How to reproduce | Expected result |
+| --- | --- | --- |
+| Network interruption | `test-upload-browser.mjs` loses the first start response and disconnects Chrome during upload. | The retry uses the same key. The UI pauses and recovers. Only successful completion reveals a code. |
+| Resume | The browser tests change file bytes inside and outside the sampled fingerprint, then choose the original file. The large test reloads after part 1. | Wrong content sends no parts. Re-hash saved parts and upload only missing or damaged parts. The reconstructed download matches SHA-256. |
+| Repeated requests | `test-upload-api.mjs` races starts and completions. Replay a key with conflicting metadata. | One reservation, one completed charge and one code. A conflicting start returns 409. |
+| Two tabs | Start a transfer in one tab and try to resume or cancel it in another. | On browsers with Web Locks, the second tab reports the active transfer without signing, sending or aborting parts. |
+| Revoke | Keep a download open and revoke twice. `test-shares.mjs` also injects one storage deletion failure. | After confirmed deletion a new Range request fails. On failure, redemption is blocked, quota remains held and the owner can retry. A stream already open may finish. |
+| Access control | Use two fixture accounts and an unauthenticated client. | Other users receive 404 for parts, signing, completion, abort, code access, replacement and revoke. Signed-out management requests return 401. |
+| Attempt limits | Send sequential and simultaneous invalid fixtures and concurrent valid lookups in an isolated schema. | A fixed ten-minute window admits at most ten failed attempts or thirty total attempts per IP. Further attempts return 429 with `Retry-After`. |
 
-No `worker/` directory, `WORKER_DOWNLOAD_BASE_URL`, or `DOWNLOAD_TOKEN_SECRET` exist in this build.
+## Storage and recovery invariants
 
-## 2. Fixes Implemented (1–9)
+1. The R2 clients use `WHEN_REQUIRED` for checksum calculation and response validation. Exercise both the correct length and an oversized PUT. Record HTTP/2 as untested if the endpoint negotiates only HTTP/1.1. Completion checks actual sizes independently.
+2. After storage commits and the database still says `COMPLETING`, retry completion. Only the expected write ID, length and composite ETag permit recovery.
+3. Only a locked `COMPLETING` row may move reserved bytes to used bytes and issue the first code. Concurrent retries must return that same receipt.
+4. List and resume `COMPLETING` uploads. Expired uploads in that state and pending `ABORTING` rows must be reclaimable.
+5. A wrong part returns 422 and identifies the part. Keep the multipart upload available for selective repair.
+6. Sign at most three parts per call for 900 seconds. Enforce a lifetime budget of `10 × part count + 50` signed URLs.
+7. Replay a reservation with no multipart ID. Persist only one winning ID and abort redundant multipart uploads.
+8. Run overlapping expiry and cancellation attempts. Verify storage cleanup and a single quota release, including the crash window after R2 completion. Daily usage remains charged.
+9. Reserve redemption attempts atomically. Invalid, expired and revoked codes have the same public response. The server enforces the limit without relying on a WAF.
 
-| # | Fix | Where Implemented & Verified |
-| :-: | :--- | :--- |
-| 1 | R2 `S3Client` `requestChecksumCalculation` & `responseChecksumValidation` = `"WHEN_REQUIRED"` | `src/lib/r2.ts`, `scripts/day1-r2-tests.mjs` |
-| 2 | `/complete` retry: `NoSuchUpload` / `412` → `HeadObject` checks `write-id`, size, composite ETag | `src/app/api/uploads/[id]/complete/route.ts` (`test-upload-api.mjs` PASS 9) |
-| 3 | Concurrent `/complete`: re-check status under row lock in final tx; only `COMPLETING` moves quota & mints code; `COMPLETED` returns existing code | `src/app/api/uploads/[id]/complete/route.ts` (`test-upload-api.mjs` PASS 9, `verify-prod.mjs` PASS PROD-3b) |
-| 4 | Resume & `/parts` include `COMPLETING` rows; cleanup handles expired `INITIATED`, `COMPLETING`, `ABORTING` | `parts/route.ts`, `ResumeBanner.tsx`, `src/lib/cleanup.ts` (PASS 8, B1, Phase 4 PASS 8) |
-| 5 | Bad part does not abort the upload; re-upload only affected parts | `complete/route.ts`, `useMultipartUpload.ts` (`test-upload-api.mjs` PASS 7, `test-upload-browser.mjs` PASS C) |
-| 6 | Sign 3 URLs at a time, 15-min (`900s`) expiry, cap `total_parts * 10 + 50` | `validation.ts`, `parts/sign/route.ts`, `useMultipartUpload.ts` (`test-upload-api.mjs` PASS 5) |
-| 7 | `/start` replay without `r2_upload_id`: create, save only if NULL, abort extra | `start/route.ts` (`test-upload-api.mjs` PASS 3) |
-| 8 | No advisory lock; idempotent cleanup releases quota only once (`quota_released_at IS NULL`) | `src/lib/cleanup.ts` (`test-upload-api.mjs` PASS 12, Phase 4 PASS 8) |
-| 9 | Atomic increment-and-return rate limit upsert (Vercel WAF rule optional, not configured) | `src/lib/rate-limit.ts` (Phase 4 PASS 7, `verify-prod.mjs` PASS PROD-7) |
+## Release checks
 
-## 3. Verified Results Checklist
-
-### Day 1 R2 Tests (`npm run day1:r2`)
-- [x] Test 1 (HTTP/1.1): oversized `6 MiB` and chunked `6 MiB` against `5 MiB` signed `Content-Length` rejected with `403 SignatureDoesNotMatch`; `0` committed parts. Control `5 MiB` returned `200`, matching MD5 ETag, `Access-Control-Expose-Headers: ETag,Content-Length,Content-Range`.
-- [x] Test 1 ALPN note: `*.r2.cloudflarestorage.com` negotiates `http/1.1` only (`h2` not offered; forced HTTP/2 failed with `ERR_HTTP2_ERROR` and committed `0` parts).
-- [x] Test 2: Skipped (Fallback 2 selected from the start; no Cloudflare Worker).
-- [x] Test 3: `ListParts` ETags match local MD5; composite ETag matched (`48915a67055e6669b74450e4a7c2bc9b-2`); post-complete `ListParts` returned `NoSuchUpload` and `HeadObject` verified `write-id`/size/composite ETag; presigned `GET` `Range` returned `206` with `Content-Disposition: attachment`, `Content-Type: application/octet-stream`, `Cache-Control: private, no-store`, and confirmed **`x-content-type-options: null`** and **`content-security-policy: null`**; unequal non-trailing parts (`5/6/1 MiB`) rejected with `400 InvalidPart`.
-
-### Phase 1 — Auth & Schema
-- [x] `db/schema.sql` migrated cleanly against Neon (`9` tables, `global_quota` seed row verified).
-- [x] Real production GitHub OAuth sign-in on `https://beggingforbytes.vercel.app` created `"user"` + `"account"` (`providerId: 'github'`) rows; sign-out deleted the `"session"` row immediately (`sessions: []`).
-- [x] Real production Google OAuth sign-in on `https://beggingforbytes.vercel.app` created `"user"` + `"account"` (`providerId: 'google'`) rows and landed on `/upload`; sign-out deleted the `"session"` row immediately (`sessions: []`).
-- [x] Fixed `state_mismatch` redirect from immutable Vercel deployment URLs by hopping `/login` to `NEXT_PUBLIC_APP_URL` before starting OAuth and setting `onAPIError.errorURL: '/login'`.
-
-### Phase 2 — Control Plane (`node scripts/test-upload-api.mjs`)
-- [x] All 12 checks passed against real Neon + real R2 (unauth `401`, parallel idempotent `/start`, Fix 7, concurrent limit `429`, Fix 6, real 20 MiB upload, Fix 5, Fix 4, Fix 2 + Fix 3 concurrent `/complete`, cross-user `404`, abort keeping daily budget non-refunded, Fix 8 concurrent cleanup).
-
-### Phase 3 — Browser Uploader (`node scripts/test-upload-browser.mjs`, real Chrome)
-- [x] Fixed real offline race caught in Chrome (`POST /parts/sign` and `POST /complete` now pause on offline `fetch` failures instead of failing with `"Failed to fetch"`).
-- [x] Offline mid-`PUT` cut → pause → auto-resume → matching SHA-256 → local SVG QR modal.
-- [x] `ResumeBanner` showed `COMPLETING` row (`FINALIZING PENDING`, `2 / 3 parts uploaded`).
-- [x] Decoy file with identical name and size rejected via `partialHash` (`0` PUTs).
-- [x] Web Lock blocked second tab with `0` `/parts`, `/parts/sign`, or R2 `PUT` requests.
-- [x] Resume skipped Parts 1–2 and uploaded only `partNumber=3`.
-- [x] Fix 5 (`422` simulated on first `/complete` for part 2) re-uploaded only part 2 and completed with matching SHA-256.
-- [x] `ResumeBanner` Cancel confirmed `ABORTED` and released quota.
-- [x] Zero unexpected console errors.
-
-### Phase 4 — Redemption, Revoke, Cleanup & Dashboard (`node scripts/test-phase4.mjs`)
-- [x] Unauthenticated cron/code/revoke → `401`; cross-user code/revoke → `404`.
-- [x] Incognito `/s#CODE` auto-filled from `#fragment`, redeemed, Range `206` + full SHA-256 matched, `nosniff` absent, `download_count` stayed `1`.
-- [x] Dashboard displayed `REVOKE INCOMPLETE` + `Retry revoke` on simulated `502`.
-- [x] Real `Retry revoke` deleted R2 object (old presigned `GET` → `404`), wiped encrypted code columns (`NULL`), released quota, and returned byte-identical `404` for revoked vs bogus code.
-- [x] Fix 9 atomic rate limit: 10× `404` followed by 2× `429` with `Retry-After`.
-- [x] `GET /api/internal/cleanup` reclaimed expired share & `COMPLETING` upload idempotently.
-
-### Phase 5 — Live Production Verification (`node scripts/verify-prod.mjs` on `https://beggingforbytes.vercel.app`)
-- [x] `PASS PROD-0`: Unauth `401` and live `GET /api/internal/cleanup` `200` (`errors: 0`).
-- [x] `PASS PROD-3a`: Parallel `/start` idempotency (`[200, 201]`, reserved once).
-- [x] `PASS PROD-4`: Real Chrome Web Lock blocked Tab 2 with `0` requests on prod.
-- [x] `PASS PROD-1/2`: Real production CORS resume skipped Part 1, survived mid-Part-2 offline cut (`putParts: ['2', '2', '3']`), completed with matching SHA-256 (`A2HDH-H2529`).
-- [x] `PASS PROD-3b`: Live `/complete` replay returned identical code and exact quota.
-- [x] `PASS PROD-6`: All 6 cross-user endpoints returned `404`.
-- [x] `PASS PROD-5`: Redeem `206`, revoke `200`, post-revoke Range `404`, uniform `404`, ciphertext wiped.
-- [x] `PASS PROD-7`: Live rate limit after 2 prior fails returned 8× `404` then 2× `429`.
-- [x] Final audit: `r2Objects: 0`, `r2OpenMultipartUploads: 0`, `globalQuota: { used_bytes: '0', reserved_bytes: '0' }`.
-
-## 4. Explicitly Unverified Paths
-
-- Automatic Vercel Hobby daily cron trigger firing on schedule at `0 3 * * *` UTC (endpoint itself verified live via manual `GET` with `CRON_SECRET`).
-- Full `500 MiB` (`63`-part) transfer timing and browser RAM profiling (verified up to `24 MiB` / `3` parts).
-- `Fast 3G` throttling end-to-end (tested with hard offline cuts and real network transfers).
-- Already-open HTTP `200` download TCP stream racing with revoke (documented Fallback 2 limit; subsequent `Range` requests verified to return `404`).
-- Real R2 `DeleteObject` transient failure returning `502 REVOKE_INCOMPLETE` (UI retry path verified via Playwright `502` interception).
-- Forced `IfNoneMatch: '*'` collision with a foreign `write-id`.
-- Optional Vercel WAF `404`-filtered rate-limit rule (not configured; Postgres atomic limiter Fix 9 is active).
-- Same-email account linking between GitHub and Google (both live sign-ins verified cleanly using two distinct verified emails).
-- `pg` future-major notice: `sslmode=require` will adopt libpq semantics in `pg-connection-string` v3 / `pg` v9 (current behavior uses `verify-full`).
+- Verify the deployment commit and production alias. Check private bucket access, allowed upload origins, ETag exposure, one-day multipart abort and two-day object deletion policies in the storage console.
+- Confirm `GET /api/internal/cleanup` rejects missing or incorrect credentials. Run authorized cleanup only against controlled test data. Check the daily 03:00 UTC schedule separately. Upload start also reclaims expired items.
+- Downloads use direct presigned R2 GETs bounded by share expiry. Compare attachment metadata, full SHA-256, Range responses, code replacement and post-revoke behavior. There is no download proxy.
+- Check 320, 390 and 1024 px widths. The browser suites run axe on the main screens, exercise focus return after Escape, and test saving the QR. Try keyboard navigation and a real mobile share sheet separately.
+- Verify GitHub and optionally Google sign-in with a real account before releasing provider changes. Local tests check redirect destinations and session invalidation. They do not complete a provider consent flow.
+- Review service usage before repeating large tests. Cleanup does not reverse consumed request or network allowances.

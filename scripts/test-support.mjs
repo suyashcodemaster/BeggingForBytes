@@ -4,14 +4,19 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Pool } from 'pg';
-import { S3Client, AbortMultipartUploadCommand, DeleteObjectCommand, ListMultipartUploadsCommand } from '@aws-sdk/client-s3';
+import {
+  S3Client,
+  AbortMultipartUploadCommand,
+  DeleteObjectCommand,
+  ListMultipartUploadsCommand,
+} from '@aws-sdk/client-s3';
 
 process.loadEnvFile('.env.local');
 
 // Deliberately exclude public. A failed search_path must never fall back to the app tables.
 export async function isolatedDatabase() {
   const url = new URL(process.env.DATABASE_URL);
-  if (url.searchParams.get('sslmode') === 'require') url.searchParams.set('sslmode','verify-full');
+  if (url.searchParams.get('sslmode') === 'require') url.searchParams.set('sslmode', 'verify-full');
   url.hostname = url.hostname.replace('-pooler.', '.');
   const schema = 'bfb_test_' + randomUUID().replaceAll('-', '');
   url.searchParams.set('options', '-csearch_path=' + schema);
@@ -38,9 +43,11 @@ export async function cleanupFixtures(pool, s3, userIds) {
     const open = await s3.send(new ListMultipartUploadsCommand({ Bucket: bucket, Prefix: prefix }));
     for (const upload of open.Uploads ?? []) {
       assert.ok(upload.Key.startsWith(prefix));
-      await s3.send(new AbortMultipartUploadCommand({ Bucket: bucket, Key: upload.Key, UploadId: upload.UploadId }));
+      await s3.send(
+        new AbortMultipartUploadCommand({ Bucket: bucket, Key: upload.Key, UploadId: upload.UploadId })
+      );
     }
-    for (const {object_key: key} of rows) {
+    for (const { object_key: key } of rows) {
       assert.ok(key.startsWith(prefix));
       await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
     }
@@ -96,14 +103,17 @@ export async function testUser(pool, label, live = false) {
   const sessionId = `sess_${crypto.randomUUID().replace(/-/g, '')}`;
   const rawToken = crypto.randomBytes(24).toString('base64url');
   const expiresAt = new Date(Date.now() + 3600_000);
-  await pool.query(
-    `INSERT INTO "user" ("id", "name", "email", "emailVerified") VALUES ($1, $2, $3, true)`,
-    [userId, `BFB test ${label}`, `${userId}@example.test`]
-  );
-  await pool.query(
-    `INSERT INTO "session" ("id", "expiresAt", "token", "userId") VALUES ($1, $2, $3, $4)`,
-    [sessionId, expiresAt, rawToken, userId]
-  );
+  await pool.query(`INSERT INTO "user" ("id", "name", "email", "emailVerified") VALUES ($1, $2, $3, true)`, [
+    userId,
+    `BFB test ${label}`,
+    `${userId}@example.test`,
+  ]);
+  await pool.query(`INSERT INTO "session" ("id", "expiresAt", "token", "userId") VALUES ($1, $2, $3, $4)`, [
+    sessionId,
+    expiresAt,
+    rawToken,
+    userId,
+  ]);
   const sig = await makeSignature(rawToken, process.env.BETTER_AUTH_SECRET);
   const signedVal = encodeURIComponent(`${rawToken}.${sig}`);
   const cookieName = (live ? '__Secure-' : '') + 'better-auth.session_token';

@@ -23,7 +23,7 @@ export async function POST(request: Request) {
     const existing = await getPool().query(lookup, key);
     if (existing.rowCount) return { row: existing.rows[0], status: 200 };
     await runCleanup({ limit: 5, userId }).catch(() => {});
-    return withTransaction(async client => {
+    return withTransaction(async (client) => {
       // This lock serializes new reservations. Any insert error rolls back the entire reservation.
       const ledger = await lockQuotaLedgers(client, userId);
       const replay = await client.query(lookup, key);
@@ -38,8 +38,19 @@ export async function POST(request: Request) {
            file_last_modified, partial_hash, object_key, expiry_hours, sha256_hex, upload_expires_at
          ) VALUES ($1, $2, $3, 'INITIATED', $4, $5, $6, $7, $8, $9, $10, $11, $12, now() + interval '24 hours')
          RETURNING ${fields}`,
-        [id, ...key, input.filename, input.sizeBytes, PART_SIZE_BYTES, computeTotalParts(input.sizeBytes),
-          input.lastModified, input.partialHash, `transfers/${userId}/${id}`, input.expiryHours, input.sha256Hex ?? null]
+        [
+          id,
+          ...key,
+          input.filename,
+          input.sizeBytes,
+          PART_SIZE_BYTES,
+          computeTotalParts(input.sizeBytes),
+          input.lastModified,
+          input.partialHash,
+          `transfers/${userId}/${id}`,
+          input.expiryHours,
+          input.sha256Hex ?? null,
+        ]
       );
       return { row: rows[0], status: 201 };
     });
@@ -50,22 +61,42 @@ export async function POST(request: Request) {
   }));
   if ('error' in result) return result.error;
   const { row, status } = result;
-  if (!['INITIATED', 'COMPLETING'].includes(row.status) || row.upload_expires_at.getTime() <= Date.now() ||
-      row.filename !== data.filename || Number(row.declared_size) !== data.sizeBytes ||
-      Number(row.file_last_modified) !== data.lastModified || row.partial_hash !== data.partialHash ||
-      row.expiry_hours !== data.expiryHours || row.sha256_hex !== (data.sha256Hex ?? null)) {
-    return apiError(409, 'IDEMPOTENCY_CONFLICT', 'This request belongs to another file or a finished upload.');
+  if (
+    !['INITIATED', 'COMPLETING'].includes(row.status) ||
+    row.upload_expires_at.getTime() <= Date.now() ||
+    row.filename !== data.filename ||
+    Number(row.declared_size) !== data.sizeBytes ||
+    Number(row.file_last_modified) !== data.lastModified ||
+    row.partial_hash !== data.partialHash ||
+    row.expiry_hours !== data.expiryHours ||
+    row.sha256_hex !== (data.sha256Hex ?? null)
+  ) {
+    return apiError(
+      409,
+      'IDEMPOTENCY_CONFLICT',
+      'This request belongs to another file or a finished upload.'
+    );
   }
 
   try {
     await initializeUpload(row);
   } catch {
     // The same key can safely retry a lost response. Uninitialized rows can also be resumed or canceled.
-    return apiError(502, 'STORAGE_UNAVAILABLE', 'Storage did not respond. Resume this upload or cancel to free space.',
-      { transferId: row.id });
+    return apiError(
+      502,
+      'STORAGE_UNAVAILABLE',
+      'Storage did not respond. Resume this upload or cancel to free space.',
+      { transferId: row.id }
+    );
   }
-  return NextResponse.json({
-    transferId: row.id, status: row.status, partSize: row.part_size,
-    totalParts: row.total_parts, uploadExpiresAt: row.upload_expires_at,
-  }, { status, headers: { 'Cache-Control': 'private, no-store' } });
+  return NextResponse.json(
+    {
+      transferId: row.id,
+      status: row.status,
+      partSize: row.part_size,
+      totalParts: row.total_parts,
+      uploadExpiresAt: row.upload_expires_at,
+    },
+    { status, headers: { 'Cache-Control': 'private, no-store' } }
+  );
 }

@@ -32,7 +32,7 @@ async function reclaim(row: Retirement) {
     if ((await headR2Object(key)).exists) throw new Error('Object still present');
   }
 
-  return withTransaction(async client => {
+  return withTransaction(async (client) => {
     await lockQuotaLedgers(client, owner);
     const released = await client.query(
       `UPDATE transfers SET
@@ -51,22 +51,34 @@ async function reclaim(row: Retirement) {
 
 export async function endTransfer(id: string, userId: string, action: 'abort' | 'revoke') {
   const revoke = action === 'revoke';
-  const { rows: [row] } = await getPool().query<Retirement>(
+  const {
+    rows: [row],
+  } = await getPool().query<Retirement>(
     `UPDATE transfers SET status = $3, code_ciphertext = NULL, code_iv = NULL, code_auth_tag = NULL,
        revoked_at = CASE WHEN $3 = 'REVOKED' THEN COALESCE(revoked_at, now()) ELSE revoked_at END
      WHERE id = $1 AND user_id = $2 AND status = ANY($4::text[]) AND quota_released_at IS NULL
      RETURNING ${fields}`,
-    [id, userId, revoke ? 'REVOKED' : 'ABORTING',
-      revoke ? ['COMPLETED', 'REVOKED'] : ['INITIATED', 'COMPLETING', 'ABORTING']]
+    [
+      id,
+      userId,
+      revoke ? 'REVOKED' : 'ABORTING',
+      revoke ? ['COMPLETED', 'REVOKED'] : ['INITIATED', 'COMPLETING', 'ABORTING'],
+    ]
   );
   if (!row) {
-    const { rows: [current] } = await getPool().query(
+    const {
+      rows: [current],
+    } = await getPool().query(
       'SELECT status, quota_released_at, object_deleted_at FROM transfers WHERE id=$1 AND user_id=$2',
       [id, userId]
     );
     if (!current) return 'missing';
-    if (current.status === (revoke ? 'REVOKED' : 'ABORTED') && current.quota_released_at &&
-        (!revoke || current.object_deleted_at)) return 'done';
+    if (
+      current.status === (revoke ? 'REVOKED' : 'ABORTED') &&
+      current.quota_released_at &&
+      (!revoke || current.object_deleted_at)
+    )
+      return 'done';
     return 'conflict';
   }
   try {
@@ -79,10 +91,16 @@ export async function endTransfer(id: string, userId: string, action: 'abort' | 
 
 export async function runCleanup(options: { limit: number; userId?: string }) {
   const pool = getPool();
-  const summary = { expiredUploadsAborted: 0, expiredSharesDeleted: 0, unreleasedReclaimed: 0,
-    rateLimitsDeleted: 0, errors: 0 };
+  const summary = {
+    expiredUploadsAborted: 0,
+    expiredSharesDeleted: 0,
+    unreleasedReclaimed: 0,
+    rateLimitsDeleted: 0,
+    errors: 0,
+  };
   // Claim expiry before deletion, so a concurrent finalizer cannot publish a removed file.
-  // Reconsider abandoned cancellations immediately, including those well inside the upload TTL.
+  // Wait for any concurrent claim. Skipping a locked row can make a racing start see
+  // stale reservations and return 429 while the other request is freeing its slots.
   const { rows } = await pool.query<Retirement>(
     `WITH due AS (
        SELECT id FROM transfers
@@ -92,7 +110,7 @@ export async function runCleanup(options: { limit: number; userId?: string }) {
          status IN ('ABORTING','REVOKED','EXPIRED','FAILED')
        )
        ORDER BY (user_id = $2) DESC, COALESCE(expires_at, upload_expires_at), id
-       LIMIT $1 FOR UPDATE SKIP LOCKED
+       LIMIT $1 FOR UPDATE
      )
      UPDATE transfers SET
        status = CASE WHEN status IN ('INITIATED','COMPLETING','COMPLETED') THEN 'EXPIRED' ELSE status END,
@@ -105,7 +123,7 @@ export async function runCleanup(options: { limit: number; userId?: string }) {
   async function sweep() {
     for (let row = rows.pop(); row; row = rows.pop()) {
       try {
-        if (!await reclaim(row)) continue;
+        if (!(await reclaim(row))) continue;
         if (row.status !== 'EXPIRED') summary.unreleasedReclaimed++;
         else if (row.completed_at) summary.expiredSharesDeleted++;
         else summary.expiredUploadsAborted++;

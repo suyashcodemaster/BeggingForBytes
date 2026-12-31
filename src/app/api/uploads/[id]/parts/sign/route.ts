@@ -12,10 +12,7 @@ import {
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function POST(
-  request: Request,
-  context: { params: Promise<{ id: string }> }
-) {
+export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   const auth = await requireSession();
   if (auth.response) return auth.response;
   const userId = auth.session.user.id;
@@ -107,8 +104,5 @@ export async function POST(
     })
   );
 
-  return NextResponse.json(
-    { urls },
-    { status: 200, headers: { 'Cache-Control': 'private, no-store' } }
-  );
+  return NextResponse.json({ urls }, { status: 200, headers: { 'Cache-Control': 'private, no-store' } });
 }

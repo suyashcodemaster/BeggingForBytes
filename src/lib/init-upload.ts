@@ -12,21 +12,28 @@ interface MultipartSession {
 export async function initializeUpload(row: MultipartSession) {
   if (row.r2_upload_id) return row.r2_upload_id;
   const uploadId = await createR2MultipartUpload({
-    objectKey: row.object_key, filename: row.filename, writeId: row.write_id,
+    objectKey: row.object_key,
+    filename: row.filename,
+    writeId: row.write_id,
   });
   // A slow create can lose to a second request, cancellation or expiry.
   // If the database connection fails, re-read before deciding which ID to abort.
   const pool = getPool();
-  const saved = await pool.query(
-    `UPDATE transfers SET r2_upload_id = $1
+  const saved = await pool
+    .query(
+      `UPDATE transfers SET r2_upload_id = $1
      WHERE id = $2 AND r2_upload_id IS NULL AND status = 'INITIATED'
        AND quota_released_at IS NULL AND upload_expires_at > now()`,
-    [uploadId, row.id]
-  ).catch(() => null);
+      [uploadId, row.id]
+    )
+    .catch(() => null);
   if (saved?.rowCount) return uploadId;
-  const { rows: [current] } = await pool.query(
+  const {
+    rows: [current],
+  } = await pool.query(
     `SELECT r2_upload_id FROM transfers WHERE id = $1 AND status IN ('INITIATED','COMPLETING')
-       AND quota_released_at IS NULL AND upload_expires_at > now()`, [row.id]
+       AND quota_released_at IS NULL AND upload_expires_at > now()`,
+    [row.id]
   );
   if (current?.r2_upload_id !== uploadId) {
     await abortR2MultipartUpload(row.object_key, uploadId);
