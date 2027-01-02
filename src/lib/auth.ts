@@ -1,5 +1,6 @@
 import { betterAuth } from 'better-auth';
 import { nextCookies } from 'better-auth/next-js';
+import { logAuthEvent } from './auth-errors';
 import { getPool } from './db';
 
 function buildTrustedOrigins(): string[] {
@@ -45,6 +46,7 @@ function createAuth() {
 
   return betterAuth({
     appName: 'BeggingForBytes',
+    logger: { level: 'warn', log: logAuthEvent },
     baseURL,
     secret: process.env.BETTER_AUTH_SECRET,
     database: getPool(),

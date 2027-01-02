@@ -1,4 +1,5 @@
 import { headers } from 'next/headers';
+import { redirect } from 'next/navigation';
 import { NextResponse } from 'next/server';
 import { getAuth, type AuthSession } from '@/lib/auth';
 
@@ -25,6 +26,22 @@ export function apiError(
   });
 }
 
+// A failed lookup must never grant access or be mistaken for a signed-out session.
+async function readSession(requestHeaders: Headers) {
+  try {
+    return await getAuth().api.getSession({ headers: requestHeaders });
+  } catch {
+    console.error('[auth] Session lookup failed.');
+    return undefined;
+  }
+}
+
+export async function requirePageSession() {
+  const session = await readSession(await headers());
+  if (session === undefined) redirect('/login?error=service_unavailable');
+  if (!session) redirect('/login');
+}
+
 export async function requireSession(): Promise<
   { session: AuthSession; response?: never } | { session?: never; response: NextResponse }
 > {
@@ -38,9 +55,10 @@ export async function requireSession(): Promise<
   ) {
     return { response: apiError(403, 'INVALID_ORIGIN', 'Open this app directly to manage transfers.') };
   }
-  const session = await getAuth().api.getSession({
-    headers: h,
-  });
+  const session = await readSession(h);
+  if (session === undefined) {
+    return { response: apiError(503, 'SERVICE_UNAVAILABLE', 'Session check failed. Try again in a minute.') };
+  }
   if (!session) {
     return {
       response: apiError(401, 'UNAUTHORIZED', 'Authentication required.'),

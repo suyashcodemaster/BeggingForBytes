@@ -1,22 +1,11 @@
 'use client';
 
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { useState, useEffect, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { signIn, useSession } from '@/lib/auth-client';
-
-const ERROR_MESSAGES: Record<string, string> = {
-  state_mismatch:
-    'Sign-in session did not match (this happens if you switched domains or opened a deployment preview URL). Please try signing in again here.',
-  access_denied: 'Sign-in was canceled before finishing.',
-  unable_to_create_user:
-    'Your account could not be registered. Make sure your email is verified with your provider.',
-  email_not_found: 'Your sign-in provider did not share an email address for your account.',
-  account_not_linked:
-    'An account already exists with this email using a different provider. Sign in with the original provider first.',
-  unable_to_link_account:
-    'Could not link this sign-in provider to your existing account. Sign in with the original provider.',
-};
+import { signInErrorMessage } from '@/lib/auth-errors';
 
 interface LoginFormProps {
   hasGoogleOAuth: boolean;
@@ -25,12 +14,13 @@ interface LoginFormProps {
 function LoginFormInner({ hasGoogleOAuth }: LoginFormProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { data: session, isPending } = useSession();
+  const { data: session, isPending, error: sessionError } = useSession();
   const [activeProvider, setActiveProvider] = useState<'github' | 'google' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
 
   const canonicalUrl = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '');
-  const queryError = searchParams.get('error');
+  const errorCode = sessionError ? 'service_unavailable' : searchParams.get('error');
+  const error = startError ?? (errorCode && signInErrorMessage(errorCode));
 
   // If opened via an immutable Vercel deployment URL instead of the registered
   // production origin, hop to the canonical origin BEFORE starting OAuth so
@@ -52,22 +42,22 @@ function LoginFormInner({ hasGoogleOAuth }: LoginFormProps) {
   }, [canonicalUrl]);
 
   useEffect(() => {
-    if (!isPending && session) {
+    if (!isPending && session && !sessionError) {
       router.replace('/upload');
     }
-  }, [isPending, session, router]);
+  }, [isPending, session, sessionError, router]);
 
   useEffect(() => {
-    if (queryError) {
-      setError(
-        ERROR_MESSAGES[queryError] ||
-          `Sign-in failed (${queryError.replace(/[^a-zA-Z0-9_-]/g, '')}). Please try again.`
-      );
+    // Back from the provider can restore the page with both buttons disabled.
+    function onPageShow(event: PageTransitionEvent) {
+      if (event.persisted) setActiveProvider(null);
     }
-  }, [queryError]);
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, []);
 
   async function handleOAuth(provider: 'github' | 'google') {
-    setError(null);
+    setStartError(null);
     setActiveProvider(provider);
     try {
       const res = await signIn.social({
@@ -75,12 +65,13 @@ function LoginFormInner({ hasGoogleOAuth }: LoginFormProps) {
         callbackURL: '/upload',
         errorCallbackURL: '/login',
       });
-      if (res?.error) {
-        setError(res.error.message || 'Sign-in could not be started.');
+      if (res.error || !res.data?.url) {
+        const code = res.error?.status === 503 ? 'service_unavailable' : res.error?.code;
+        setStartError(signInErrorMessage(code));
         setActiveProvider(null);
       }
     } catch {
-      setError('Unable to reach the authentication service. Please try again.');
+      setStartError(signInErrorMessage());
       setActiveProvider(null);
     }
   }
@@ -88,26 +79,20 @@ function LoginFormInner({ hasGoogleOAuth }: LoginFormProps) {
   const busy = activeProvider !== null || isPending;
 
   return (
-    <div className="max-w-md mx-auto px-4 py-12 sm:px-6 sm:py-16">
-      <div className="bg-surface border border-border-muted rounded-[2px] p-6 sm:p-8 space-y-6">
+    <div className="max-w-md mx-auto px-4 py-6 sm:px-6 sm:py-16">
+      <div className="sheet sm:p-8">
         <div className="space-y-2 border-b border-border-muted pb-4">
-          <p className="font-mono text-xs uppercase tracking-[0.12em] text-ink-secondary">
-            BFB // Sender Authentication
-          </p>
           <h1 className="text-2xl font-semibold tracking-[-0.02em]">Sign in to send files</h1>
           <p className="text-sm text-ink-secondary">
-            Receiving a file by code requires no account. Sending, viewing history, and revoking transfers
-            require sign-in.
+            Sign in to manage your transfers. You can receive a file with just a code.
           </p>
         </div>
 
-        {error && (
-          <div
-            role="alert"
-            className="p-3 bg-danger-bg border border-danger/30 rounded-[2px] text-sm text-danger"
-          >
-            {error}
-          </div>
+        {!activeProvider && error && (
+          <Alert variant="destructive">
+            <AlertTitle>Sign-in didn’t finish</AlertTitle>
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
         )}
 
         <div className="space-y-2.5">
@@ -156,8 +141,7 @@ function LoginFormInner({ hasGoogleOAuth }: LoginFormProps) {
         </div>
 
         <p className="text-xs text-ink-secondary">
-          No passwords are stored. Sessions use database-backed HTTP-only cookies that can be revoked
-          immediately on sign out.
+          We never see your password. On a shared device, sign out when you’re done.
         </p>
       </div>
     </div>
@@ -168,7 +152,7 @@ export function LoginForm({ hasGoogleOAuth }: LoginFormProps) {
   return (
     <Suspense
       fallback={
-        <div className="max-w-md mx-auto px-4 py-12 sm:px-6 sm:py-16">
+        <div className="max-w-md mx-auto px-4 py-6 sm:px-6 sm:py-16">
           <div className="bg-surface border border-border-muted rounded-[2px] p-6 sm:p-8 text-sm text-ink-secondary font-mono">
             Loading sign-in...
           </div>

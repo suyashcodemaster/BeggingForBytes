@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { betterAuth } from 'better-auth';
+import { logAuthEvent, signInErrorMessage } from '../src/lib/auth-errors.ts';
 import {
   MAX_FILE_BYTES,
   PART_SIZE_BYTES,
@@ -20,6 +22,65 @@ import {
   decryptShareCode,
   computeCodeHmac,
 } from '../src/lib/crypto.ts';
+
+test('sign-in feedback uses only known messages, including for unusual query keys', () => {
+  for (const code of ['state_mismatch', 'state_not_found', 'state_invalid']) {
+    assert.match(signInErrorMessage(code), /this tab within five minutes/);
+  }
+  assert.match(signInErrorMessage('ACCESS_DENIED'), /canceled/);
+  assert.match(signInErrorMessage('internal_server_error'), /temporarily unavailable/);
+  for (const code of ['__proto__', 'constructor', 'toString', 'private-provider-detail']) {
+    assert.equal(signInErrorMessage(code), signInErrorMessage());
+  }
+});
+
+test('OAuth rejects stale attempts, accepts cancellation on retry and keeps state out of logs', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const error = t.mock.method(console, 'error', () => {});
+  const baseURL = 'http://localhost:3000';
+  const auth = betterAuth({
+    baseURL,
+    secret: randomBytes(32).toString('hex'),
+    // Use the in-memory adapter with the same signed state cookie as production.
+    account: { storeStateStrategy: 'database' },
+    socialProviders: { google: { clientId: 'test', clientSecret: 'test' } },
+    onAPIError: { errorURL: '/login' },
+    logger: { level: 'warn', log: logAuthEvent },
+  });
+  async function start() {
+    const response = await auth.handler(new Request(baseURL + '/api/auth/sign-in/social', {
+      method: 'POST',
+      headers: { origin: baseURL, 'content-type': 'application/json' },
+      body: JSON.stringify({ provider: 'google', callbackURL: '/upload', errorCallbackURL: '/login' }),
+    }));
+    assert.equal(response.status, 200);
+    const state = new URL((await response.json()).url).searchParams.get('state');
+    const signed = response.headers.getSetCookie().find((value) => value.includes('.state='));
+    assert.ok(state && signed && /max-age=300\b/i.test(signed));
+    return { state, cookie: signed.split(';')[0] };
+  }
+  async function cancel(state, cookie) {
+    const url = new URL('/api/auth/callback/google?error=access_denied', baseURL);
+    if (state) url.searchParams.set('state', state);
+    const response = await auth.handler(new Request(url, { headers: cookie ? { cookie } : {} }));
+    assert.equal(response.status, 302);
+    const target = new URL(response.headers.get('location'), baseURL);
+    assert.equal(target.pathname, '/login');
+    return target.searchParams.get('error');
+  }
+  const first = await start();
+  const retry = await start();
+  assert.equal(await cancel(), 'state_not_found');
+  assert.equal(await cancel(first.state), 'state_mismatch');
+  assert.equal(await cancel(first.state, retry.cookie), 'state_mismatch');
+  assert.equal(await cancel(retry.state, retry.cookie), 'access_denied');
+  assert.equal(await cancel(retry.state, retry.cookie), 'state_mismatch');
+  logAuthEvent('error', 'Provider failure ' + first.state, { state: retry.state });
+  const calls = [...warn.mock.calls, ...error.mock.calls].map((call) => call.arguments);
+  assert.equal(calls.filter(([msg]) => msg === '[auth] Sign-in state rejected.').length, 4);
+  assert.ok(calls.every((args) => args.length === 1 && typeof args[0] === 'string'));
+  assert.ok(!JSON.stringify(calls).includes(first.state) && !JSON.stringify(calls).includes(retry.state));
+});
 
 test('attachment policy handles paths, controls, reserved names, Unicode and byte limits', () => {
   assert.equal(sanitizeFilename('../dir\\aux.txt'), '_aux.txt');

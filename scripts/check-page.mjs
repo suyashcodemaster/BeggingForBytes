@@ -3,6 +3,34 @@ import { createRequire } from 'node:module';
 
 const axe = createRequire(import.meta.url).resolve('axe-core/axe.min.js');
 
+export async function checkSignInRecovery(page, base) {
+  await page.goto(base + '/login?error=state_mismatch');
+  await page.getByText(/within five minutes/).waitFor();
+  await checkPage(page, 'expired-login');
+  const provider = page.getByRole('button', { name: 'Continue with GitHub' });
+  const endpoint = base + '/api/auth/sign-in/social';
+  await page.route(endpoint, (route) => route.fulfill({
+    status: 400,
+    json: { code: 'test_detail', message: 'test_detail' },
+  }), { times: 1 });
+  await provider.click();
+  await page.getByText(/Check your connection/).waitFor();
+  assert.ok(!(await page.locator('main').innerText()).includes('test_detail'));
+
+  // Stand in for the external provider. Back must restore usable controls.
+  await page.route(endpoint, (route) => route.fulfill({
+    json: { url: base + '/terms', redirect: true },
+  }), { times: 1 });
+  await provider.click();
+  await page.waitForURL(base + '/terms');
+  await page.goBack();
+  await page.locator('main button:enabled').first().waitFor();
+  await page.route(endpoint, (route) => route.abort('internetdisconnected'), { times: 1 });
+  await provider.click();
+  await page.getByText(/Check your connection/).waitFor();
+  assert.equal(await page.locator('main button:disabled').count(), 0);
+}
+
 export async function checkPage(page, label) {
   const original = page.viewportSize();
   for (const width of [320, 390, 1024]) {

@@ -5,11 +5,17 @@ declare global {
 }
 
 function createPool(): Pool {
-  const connectionString = process.env.DATABASE_URL;
+  let connectionString = process.env.DATABASE_URL;
   if (!connectionString) {
     throw new Error('DATABASE_URL environment variable is not configured.');
   }
 
+  // Keep pg 8's certificate and hostname checks when the 'require' alias changes.
+  const url = URL.parse(connectionString);
+  if (url?.searchParams.get('sslmode') === 'require' && url.searchParams.get('uselibpqcompat') !== 'true') {
+    url.searchParams.set('sslmode', 'verify-full');
+    connectionString = url.href;
+  }
   const pool = new Pool({
     connectionString,
     max: 5,

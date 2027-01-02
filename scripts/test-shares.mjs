@@ -1,4 +1,4 @@
-import { checkPage } from './check-page.mjs';
+import { checkPage, checkSignInRecovery } from './check-page.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -140,6 +140,7 @@ try {
   const anonPage = await anonCtx.newPage();
   await anonPage.goto(BASE_URL + '/login', { waitUntil: 'networkidle' });
   await checkPage(anonPage, 'login');
+  await checkSignInRecovery(anonPage, BASE_URL);
   for (const [provider, host] of [
     ['github', 'github.com'],
     ['google', 'accounts.google.com'],
